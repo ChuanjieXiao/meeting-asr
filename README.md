@@ -16,7 +16,10 @@
 - **说话人区分**：基于 sherpa-onnx（pyannote 分段 + CAM++ 声纹），纯 CPU、无需联网。
   实测在官方多人测试音频上说话人数全部识别正确（2/2/2/4）。
   同一人的声纹余弦相似度 0.62–0.78，不同人 0.19–0.21，所以区分有充足余量
-- **非英语音频过滤**：当前模型是英文专用版（`whisper-*.en`），遇到中文**不会报错，而是编造流利的英文**（实测把「我们这季度的年经常性收入增长百分之十二」识别成 "Thank you for watching..."）。现在会检测并**丢弃**这类片段，不把假英文写进字幕和纪要
+- **中英双语识别**：默认使用多语言模型 `whisper-small.ml`，每段自动检测语言
+  - **英文** → 显示原文 + LLM 纠错 + 中文翻译
+  - **中文** → 显示简体中文原文 + LLM 纠错，**不再重复翻译**
+  - 中文自动转简体（Whisper 默认会漂到繁体）
 
 - **数字高亮**：实时从字幕中抽取**金额 / 倍数 / 增长率 / 日期**，在字幕里**加粗并黄色底色**标出，开会时一眼扫到数字。同时把口语数字归一化（用于落盘的纪要）
   - `twelve percent` → `+12%`，`three point one percent` → `-3.1%`（方向由 grew/fell 判断）
@@ -42,7 +45,7 @@
 ```bash
 # 1. 依赖
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python "whisperlivekit[mlx-whisper]" transformers
+uv pip install --python .venv/bin/python "whisperlivekit[mlx-whisper]" transformers sherpa-onnx opencc-python-reimplemented
 
 # 2. 编译录音程序
 cd tap-capture
@@ -53,6 +56,34 @@ cd ..
 
 # 3. 下载模型（见下方“模型”一节）
 ```
+
+## 多语言模型（约 940 MB 下载，转换后 240 MB）
+
+默认配置使用多语言版 `whisper-small`，中英都能识别。安装：
+
+```bash
+mkdir -p models/whisper-small.ml && cd models/whisper-small.ml
+BASE=https://modelscope.cn/models/openai-mirror/whisper-small/resolve/master
+for f in config.json model.safetensors tokenizer.json preprocessor_config.json \
+         generation_config.json added_tokens.json special_tokens_map.json \
+         tokenizer_config.json normalizer.json vocab.json merges.txt; do
+  [ -f "$f" ] || curl -sLO "$BASE/$f"
+done
+cd ../..
+
+# 转成 CTranslate2 格式
+.venv/bin/python -c "
+from ctranslate2.converters import TransformersConverter
+TransformersConverter('models/whisper-small.ml').convert(
+    'models/whisper-small.ml-ct2', quantization='int8')
+"
+
+# faster-whisper 需要 tokenizer.json，否则会尝试联网下载
+cp models/whisper-small.ml/tokenizer.json models/whisper-small.ml-ct2/
+cp models/whisper-small.ml/preprocessor_config.json models/whisper-small.ml-ct2/
+```
+
+> 只开英文会议时，可换回英文专用模型 `models/whisper-small.en-ct2` 并把 `asr.language` 设为 `en`，更快更准。
 
 ## 说话人区分模型（约 35 MB）
 
@@ -231,7 +262,7 @@ faster-whisper 在本机加载模型要 8.6 秒。原先的顺序是先加载再
 
 ## 已知限制
 
-- **只能识别英语**。模型是 `whisper-*.en`（英文专用词表），中文等语言会被检测并跳过，不会出现在字幕里。如需中英混杂识别，需换成多语言模型（`whisper-small`，约 480MB）并改 `asr.language`
+- 换回英文专用模型（`models/whisper-small.en-ct2` + `language: en`）时更快更准，但**无法识别中文**，中文片段会被检测并跳过
 - 只采集系统音频（对方的声音），**不含自己的麦克风**。
   你自己的发言不会出现在字幕里；`speakers.self_label` 已预留，接入麦克风即可启用
 - 说话人按声纹聚类，**同一人声线变化大（感冒、切换音量）时可能被拆成两个人**，

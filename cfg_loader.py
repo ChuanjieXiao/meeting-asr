@@ -41,7 +41,10 @@ _DEFAULTS: dict[str, Any] = {
         # SimulStreaming needs the model in two formats.
         "simulstreaming_encoder_dir": "models/whisper-base.en-ct2",
         "simulstreaming_decoder_dir": "models/whisper-base.en",
-        "language": "en",
+        # "auto" lets a multilingual model detect per segment; an .en model
+        # requires "en" (it cannot emit other scripts at all).
+        "language": "auto",
+        "chinese_prompt": "以下是普通话的简体中文会议转录。",
         "host": "127.0.0.1",
         "port": 8000,
         "vad": True,

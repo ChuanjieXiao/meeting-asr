@@ -62,16 +62,29 @@ asr:
   simulstreaming_decoder_dir: "models/whisper-base.en"
 
   # 本地模型目录（已转成 CTranslate2 格式）。
-  # 实时延迟优先：base.en 单次解码 RTF≈0.03（约 30 倍实时），small.en 是 0.13。
-  # 会议实时字幕跟不上时，先用 base；如需更高精度可换 small.en（会明显变慢）。
-  model_dir: "models/whisper-small.en-ct2"
+  #
+  # whisper-small.ml-ct2 是**多语言版**（.ml = multilingual），中英都能识别。
+  # 英文专用版 whisper-small.en-ct2 遇到中文会编造英文（实测会把
+  # 「我们这季度的年经常性收入增长百分之十二」识别成 "Thank you for watching"），
+  # 所以默认改用多语言版。
+  #
+  # 如果只开英文会议、想要更快更准：换回 "models/whisper-small.en-ct2" 并把
+  # language 改成 "en"。
+  model_dir: "models/whisper-small.ml-ct2"
 
   # 允许「小模型 + 事后精修」的方案：先用 base 出实时字幕，
   # 需要更高质量时再单独用 small 重跑录音。
   fallback_model_dir: "models/whisper-small.en-ct2"
 
-  # 识别语言。英文用 en；中英混合可用 auto。
-  language: "en"
+  # 识别语言：
+  #   auto —— 每段自动检测（中英混杂会议用这个），需多语言模型
+  #   en   —— 强制英文（配 .en 模型时更快更准）
+  #   zh   —— 强制中文
+  language: "auto"
+
+  # 中文输出简体还是繁体，由这句提示决定。
+  # 不加提示时 Whisper 会漂到繁体（实测「這個項目的投資回報率」）。
+  chinese_prompt: "以下是普通话的简体中文会议转录。"
 
   # 服务监听地址与端口
   host: "127.0.0.1"

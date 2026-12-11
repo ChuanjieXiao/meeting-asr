@@ -145,11 +145,15 @@ async def stream_capture_to_asr(socket: WebSocket, watch: list[str],
         with contextlib.suppress(Exception):
             await socket.send_text(json.dumps(payload, ensure_ascii=False))
 
-    async def process_line(idx: int, raw_text: str, info) -> None:
+    async def process_line(idx: int, raw_text: str, info,
+                           lang: str = "en") -> None:
         """Enrich one caption line: figures, correction, translation, record.
 
         The transcript record is written from the RAW text before translation,
         so even a crashed meeting keeps a complete log of what was heard.
+        `lang` decides whether a translation is needed at all: a Chinese line
+        is already Chinese, so translating it would only add latency and could
+        paraphrase what the speaker actually said.
         """
         speaker_label = info.label if info else "发言人 ?"
         cards = []
@@ -168,6 +172,7 @@ async def stream_capture_to_asr(socket: WebSocket, watch: list[str],
             "time": _clock(idx),
             "speaker": info.id if info else "?",
             "speaker_label": speaker_label,
+            "lang": lang,
             "text": raw_text,
             "zh": "",
             "numbers": [c["value"] for c in cards],
@@ -200,7 +205,11 @@ async def stream_capture_to_asr(socket: WebSocket, watch: list[str],
                             {c["value"] for c in recovered})
                 await send({"type": "correction", "id": idx, "text": fixed,
                             "highlights": _highlight_spans(fixed, meeting_year)})
-            if not translator.available():
+            if lang == "zh":
+                # Already Chinese: no translation pass. The caption shows the
+                # corrected Chinese as-is.
+                await send({"type": "native", "id": idx})
+            elif not translator.available():
                 # Without a key the UI would show "翻译中…" forever.
                 await send({"type": "translation_unavailable", "id": idx})
             else:
@@ -307,19 +316,19 @@ async def stream_capture_to_asr(socket: WebSocket, watch: list[str],
         async for item in asr.results():
             if item is None:
                 continue
-            text, audio = item
+            text, audio, lang = item
             idx = next_index[0]
             next_index[0] += 1
             info = await attribute(audio)
             await send({
-                "type": "line", "id": idx, "text": text,
+                "type": "line", "id": idx, "text": text, "lang": lang,
                 "speaker": info.id if info else "?",
                 "speaker_label": info.label if info else "发言人 ?",
                 "speaker_new": bool(info.is_new) if info else False,
             })
             if info and info.is_new:
                 await send({"type": "roster", "speakers": tracker.roster()})
-            asyncio.create_task(process_line(idx, text, info))
+            asyncio.create_task(process_line(idx, text, info, lang))
             await drain_skips()
 
     try:

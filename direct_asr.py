@@ -19,6 +19,46 @@ import threading
 from cfg_loader import config
 
 
+# Characters that appear in Traditional Chinese but not in Simplified. A
+# caption containing any of them was rendered Traditional and needs a re-decode
+# with the Simplified hint.
+_t2s_converter = None
+_t2s_failed = False
+
+
+def _is_traditional(text: str) -> bool:
+    """True when the text was rendered in Traditional Chinese.
+
+    Uses OpenCC rather than a hand-written character table. A hand-kept list
+    was tried first and was wrong in both directions: it let shared characters
+    (型, 值, 市) flag Simplified lines as Traditional, and missed Traditional
+    characters outside the list.
+    """
+    global _t2s_converter, _t2s_failed
+    if _t2s_failed or not text:
+        return False
+    if _t2s_converter is None:
+        try:
+            from opencc import OpenCC
+            _t2s_converter = OpenCC("t2s")
+        except Exception:
+            # Without the dictionary we cannot classify reliably; treat
+            # everything as Simplified and never pay for a second decode.
+            _t2s_failed = True
+            return False
+    try:
+        return _t2s_converter.convert(text) != text
+    except Exception:
+        return False
+
+
+def _lang_of(detected: "str | None", text: str) -> str:
+    """Decide the language tag attached to each caption."""
+    if detected:
+        return "zh" if detected.startswith("zh") else detected
+    return "zh" if DirectASR._is_chinese(text) else ("en" if text.isascii() else "?")
+
+
 class DirectASR:
     """Single-producer, single-consumer streaming transcription."""
 
@@ -41,7 +81,21 @@ class DirectASR:
             device="cpu",
             compute_type="int8",
         )
+        # "en" pins English; "auto" lets the model detect per segment, which is
+        # what a multilingual model needs for mixed Chinese/English meetings.
         self.language = str(config.asr.get("language", "en"))
+        if self.language in ("", "auto", "None"):
+            self.language = None
+        # Traditional-vs-Simplified drift is decided by this hint alone.
+        self.chinese_prompt = str(
+            config.asr.get("chinese_prompt")
+            or "以下是普通话的简体中文会议转录。")
+        # An English-only checkpoint (.en) cannot emit CJK at all. Detect it so
+        # the guard only runs where it is needed.
+        try:
+            self.model_only_english = not self.model.model.is_multilingual
+        except Exception:
+            self.model_only_english = self.language == "en"
         # A short phrase list conditions the decoder, like a primer.
         self.hotwords = str(config.asr.get("hotwords") or "").strip()
         self._queue: "queue.Queue[bytes]" = queue.Queue()
@@ -207,6 +261,13 @@ class DirectASR:
         """Audio buffer most recently decoded, for speaker attribution."""
         return self._last_audio
 
+    @staticmethod
+    def _is_chinese(text: str) -> bool:
+        """True when the text is mostly CJK (any script) rather than Latin."""
+        cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+        latin = sum(1 for ch in text if ch.isalpha() and ch.isascii())
+        return cjk > latin
+
     def _post_skip(self, reason: str) -> None:
         """Report a dropped (non-English) segment without emitting captions."""
         if self._loop is None:
@@ -218,6 +279,7 @@ class DirectASR:
 
         audio = np.frombuffer(pcm, dtype="<i2").astype("float32") / 32768.0
         self._last_audio = audio   # kept for speaker attribution below
+        detected = None
         try:
             segments, _info = self.model.transcribe(
                 audio,
@@ -234,14 +296,39 @@ class DirectASR:
             # scores, and iterating a generator twice would decode again.
             segments = list(segments)
             text = "".join(s.text for s in segments).strip()
+            detected = getattr(_info, "language", None)
         except Exception as exc:
             text = ""
             print(f"[direct-asr] decode failed: {exc}", flush=True)
-        # The configured model is English-only. On Chinese audio it does not
-        # error - it invents fluent English ("Thank you for watching"). Emitting
-        # that would put confident fiction into the meeting record, so the
-        # segment is dropped and the reason is reported instead.
-        if text:
+
+        # Chinese needs its own decoding pass: Whisper drifts to Traditional
+        # characters without a hint (measured: "這個項目的投資回報率"). A
+        # Simplified prompt fixes it, so detect the language first and re-run
+        # only when the model actually heard Chinese.
+        # Only re-decode when the text is Traditional: Simplified output is
+        # already correct and a second pass would just cost time. Without this
+        # check every Chinese line was decoded twice.
+        if text and detected and detected.startswith("zh") and _is_traditional(text):
+            try:
+                segments, _info = self.model.transcribe(
+                    audio,
+                    language="zh",
+                    beam_size=1,
+                    word_timestamps=False,
+                    vad_filter=True,
+                    condition_on_previous_text=False,
+                    initial_prompt=self.chinese_prompt,
+                )
+                segments = list(segments)
+                text = "".join(s.text for s in segments).strip()
+                detected = "zh"
+            except Exception as exc:
+                print(f"[direct-asr] zh re-decode failed: {exc}", flush=True)
+
+        # An English-only model cannot render Chinese: it invents fluent
+        # English instead ("Thank you for watching"). Such a segment is dropped
+        # rather than written into the record as confident fiction.
+        if text and self.model_only_english:
             from language_guard import looks_non_english
             skipped, reason = looks_non_english(segments)
             if skipped:
@@ -259,8 +346,9 @@ class DirectASR:
                     self._sticky = sentence
                     continue
                 # The audio travels with the text so the consumer can run
-                # speaker attribution without re-reading the decoder buffer.
-                self._post((sentence, audio))
+                # speaker attribution without re-reading the decoder buffer;
+                # the language decides whether a translation is needed.
+                self._post((sentence, audio, _lang_of(detected, sentence)))
 
     @staticmethod
     def _ends_sentence(text: str) -> bool:

@@ -204,11 +204,35 @@ def test_language_guard() -> None:
         check(f"language guard: {name}", got == expected, f"got {got}")
 
 
+def test_script_detection() -> None:
+    """Simplified text must never be mistaken for Traditional (or vice versa).
+
+    A hand-written character table was tried first and was wrong in both
+    directions, so detection uses OpenCC; this pins that behaviour.
+    """
+    from direct_asr import _is_traditional
+
+    cases = [
+        ("這個項目的投資回報率是多少", True),
+        ("这个项目的投资回报率是多少", False),
+        ("我们需要在下个季度之前完成融资", False),
+        ("請把財務模型發給我們", True),
+        # Shared characters (型/值/市) once flagged Simplified lines.
+        ("市场估值模型", False),
+        ("Our revenue grew", False),
+    ]
+    for text, expected in cases:
+        check(f"script detection: {text[:16]}",
+              _is_traditional(text) == expected,
+              f"got {_is_traditional(text)}")
+
+
 def main() -> int:
     from cfg_loader import config
     test_numbers()
     test_corrector()
     test_language_guard()
+    test_script_detection()
     with tempfile.TemporaryDirectory() as tmp:
         test_minutes(Path(tmp))
     test_speakers(config)

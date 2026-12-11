@@ -99,6 +99,7 @@
              border-radius:3px;padding:0 2px}
   .zh.pending{color:var(--muted);font-style:italic}
   .zh.nolllm{color:var(--muted);font-style:italic;font-size:13px}
+  .zh.native{color:var(--muted);font-size:12px;font-style:italic}
 
   /* right rail */
   .right{display:flex;flex-direction:column;min-height:0;background:var(--panel);
@@ -434,6 +435,16 @@ function startListening() {
       renderCorrection(m.id, m.text, m.highlights);
     } else if (m.type === 'translation') {
       renderTranslation(m.id, m.text);
+    } else if (m.type === 'native') {
+      // Chinese input is already Chinese: nothing to translate, so hide the
+      // "翻译中…" placeholder instead of leaving it spinning.
+      const el = document.getElementById('line-' + m.id);
+      if (el) {
+        const zhEl = el.querySelector('.zh');
+        zhEl.classList.remove('pending');
+        zhEl.classList.add('native');
+        zhEl.textContent = '中文原句';
+      }
     } else if (m.type === 'translation_unavailable') {
       // No API key or the call failed: say so once per line instead of
       // leaving the caption stuck on "翻译中…" forever.
