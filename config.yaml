@@ -1,0 +1,139 @@
+# ============================================================================
+# meeting-asr 配置文件
+# ----------------------------------------------------------------------------
+# 改完直接重启服务即可生效：
+#   ./run.sh serve   (终端 1，ASR)
+#   ./run.sh ui      (终端 2，界面)
+#
+# 所有相对路径都相对于本文件所在目录。
+# ============================================================================
+
+# ---------------------------------------------------------------------------
+# LLM：负责解释会议里出现的专业术语
+# ---------------------------------------------------------------------------
+llm:
+  # 任何 OpenAI 兼容接口都行（SiliconFlow / DeepSeek / 通义 / Kimi / 本地 Ollama）
+  base_url: "https://api.siliconflow.cn/v1"
+
+  # 你的 API 密钥。
+  # 安全提示：这个文件会包含明文密钥，请不要提交到 git 或分享给别人。
+  api_key: ""      # 填入你自己的密钥（或设环境变量 LLM_API_KEY）
+
+  # 模型名。要用你的账号实际能调用、且出现在 /v1/models 里的名字。
+  # SiliconFlow 可用示例：
+  #   deepseek-ai/DeepSeek-V4.1-Flash   (快，适合实时场景，推荐)
+  #   deepseek-ai/DeepSeek-V4-Flash
+  #   zai-org/GLM-5.2
+  model: "deepseek-ai/DeepSeek-V4.1-Flash"
+
+  # 单次解释请求的超时（秒）。太长会让卡片转圈，太短会误报失败。
+  timeout: 30
+
+  # 解释的温度。低温度更稳定，0.2 适合术语解释这种确定性任务。
+  temperature: 0.2
+
+  # 关闭模型的"思考"通道：解释要秒回，且只让最终文本进入界面。
+  # 保持 true。设为 false 会把推理过程也一起生成，明显更慢。
+  disable_thinking: true
+
+  # 注意：不设置 max_tokens —— 由模型自己决定何时结束，
+  # 长度由系统提示词约束（要求只输出 1-3 句解释，不加任何其他内容）。
+
+# ---------------------------------------------------------------------------
+# ASR：语音识别
+# ---------------------------------------------------------------------------
+asr:
+  # WhisperLiveKit 服务地址（./run.sh serve 会监听这里）
+  wlk_url: "ws://127.0.0.1:8000/asr"
+
+  # faster-whisper 后端。改为 mlx-whisper 可走 Apple GPU（但模型需在 HF 上）。
+  backend: "faster-whisper"
+
+  # 流式策略：
+  #   simulstreaming —— 增量解码（AlignAtt），不重复解码同一段音频，延迟低得多。
+  #                     实测 8.1s 音频：处理尾延迟 0.6s（localagreement 是 4.8s）。
+  #   localagreement —— 旧策略，每段结束重解整个窗口，会越跑越落后。
+  backend_policy: "simulstreaming"
+
+  # --- simulstreaming 专用：本地模型需要拆成两半 ---
+  # encoder：CTranslate2 格式（faster-whisper 用），速度快
+  simulstreaming_encoder_dir: "models/whisper-base.en-ct2"
+  # decoder：PyTorch/safetensors 原格式（SimulStreaming 解码头必须是这个）
+  simulstreaming_decoder_dir: "models/whisper-base.en"
+
+  # 本地模型目录（已转成 CTranslate2 格式）。
+  # 实时延迟优先：base.en 单次解码 RTF≈0.03（约 30 倍实时），small.en 是 0.13。
+  # 会议实时字幕跟不上时，先用 base；如需更高精度可换 small.en（会明显变慢）。
+  model_dir: "models/whisper-small.en-ct2"
+
+  # 允许「小模型 + 事后精修」的方案：先用 base 出实时字幕，
+  # 需要更高质量时再单独用 small 重跑录音。
+  fallback_model_dir: "models/whisper-small.en-ct2"
+
+  # 识别语言。英文用 en；中英混合可用 auto。
+  language: "en"
+
+  # 服务监听地址与端口
+  host: "127.0.0.1"
+  port: 8000
+
+  # VAD（语音活动检测）：切掉静音段，避免 Whisper 在静音处"编造"内容。
+  # 强烈建议保持 true。
+  vad: true
+
+  # VAD 的判定粒度（秒）。默认 0.04 即可，一般不用改。
+  vac_chunk_size: 0.04
+
+  # 热词：喂给解码器作为初始提示。
+  # 已弃用（默认留空）：热词会强制解码器偏向预设词，导致静音段幻觉、
+  # 以及无关文本粘连前缀（实测出现 "ARR-Qbernetes"、"please."）。
+  # 现在改用 LLM 事后校正（corrector.py）：只修正真实说出的内容，
+  # 且能结合上下文判断，副作用小得多。
+  # 如需强行启用，填英文逗号分隔词表即可。
+  hotwords: ""
+
+  # ASR 服务日志级别：DEBUG / INFO / WARNING / ERROR / CRITICAL
+  # 上游默认是 DEBUG，实测启动日志 45KB/571 行；INFO 只有 1.5KB/24 行。
+  # 长时间开会时 DEBUG 会持续堆积无用调试信息，保持 INFO。
+  log_level: "INFO"
+
+# ---------------------------------------------------------------------------
+# 采集：Core Audio Tap 录制系统音频
+# ---------------------------------------------------------------------------
+capture:
+  # 界面打开即自动持续采集，没有时长限制。
+  # 下面这项只影响命令行模式 ./run.sh capture（不指定秒数时）。
+  default_seconds: 20
+
+  # tap-capture 可执行文件位置（相对于本目录）
+  binary: "tap-capture/tap-capture"
+
+# ---------------------------------------------------------------------------
+# 关键词：哪些术语需要被解释
+# ---------------------------------------------------------------------------
+keywords:
+  # 你关心的领域术语。这份列表有两个作用：
+  #   1) 作为 ASR 的 context 偏置 —— 让识别器更可能把这些词听对
+  #      （实测：不传时 SLA 会被听成 "slaw"）
+  #   2) 作为必解释列表 —— 出现就解释，不受通用规则限制
+  watchlist:
+    - Kubernetes
+    - EBITDA
+    - SLA
+    - ARR
+    - p99
+    - OKR
+
+  # 除了 watchlist 之外，是否自动识别其他"看起来像术语"的词
+  # （大写缩写、CamelCase、长连字符词、句中首字母大写词）
+  auto_detect: true
+
+  # 术语最短长度，过滤掉过短的误判
+  min_length: 3
+
+# ---------------------------------------------------------------------------
+# 界面服务
+# ---------------------------------------------------------------------------
+ui:
+  host: "127.0.0.1"
+  port: 8765

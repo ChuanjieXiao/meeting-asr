@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Meeting ASR — 实时会议转写</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --panel2:#1e222b; --line:#2a2f3a;
+    --text:#e6e8ee; --muted:#9aa3b2; --accent:#4f8cff; --ok:#35c76e;
+    --warn:#f0b429; --err:#ef5350; --kw:#c792ea;
+  }
+  @media (prefers-color-scheme: light){
+    :root{ --bg:#f6f7f9; --panel:#fff; --panel2:#f0f2f6; --line:#e2e6ee;
+           --text:#1a1d24; --muted:#5f6878; }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font:14px/1.6 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;}
+  header{display:flex;align-items:center;gap:12px;padding:14px 20px;
+         border-bottom:1px solid var(--line);background:var(--panel);}
+  header h1{font-size:15px;margin:0;font-weight:600;letter-spacing:.2px}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none}
+  .dot.rec{background:var(--err);animation:pulse 1.2s infinite}
+  .dot.run{background:var(--accent);animation:pulse .9s infinite}
+  .dot.ok{background:var(--ok)}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
+  .status{color:var(--muted);font-size:13px}
+  .spacer{flex:1}
+
+  .wrap{display:grid;grid-template-columns:minmax(0,1fr);
+        height:calc(100vh - 57px);overflow:hidden}
+  @media(max-width:900px){.wrap{grid-template-columns:1fr;grid-template-rows:1fr auto}}
+
+  .left{display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--line)}
+  .toolbar{display:flex;gap:10px;align-items:center;padding:12px 20px;
+           border-bottom:1px solid var(--line);background:var(--panel2);flex-wrap:wrap}
+  .toolbar label{font-size:12px;color:var(--muted)}
+  input[type=number],input[type=text]{
+    background:var(--panel);color:var(--text);border:1px solid var(--line);
+    border-radius:8px;padding:7px 10px;font:inherit;outline:none}
+  input[type=text]{min-width:220px}
+  input:focus{border-color:var(--accent)}
+  button{background:var(--accent);color:#fff;border:0;border-radius:8px;
+         padding:8px 16px;font:inherit;font-weight:600;cursor:pointer}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  button.ghost{background:transparent;color:var(--text);border:1px solid var(--line)}
+
+  .transcript{flex:1;overflow-y:auto;padding:20px;min-height:0}
+  .line{padding:10px 0;border-bottom:1px solid var(--line);display:flex;gap:12px}
+  .line:last-child{border-bottom:0}
+  .ts{color:var(--muted);font-variant-numeric:tabular-nums;font-size:12px;
+      flex:none;padding-top:3px;min-width:74px}
+  .body{flex:1;min-width:0}
+  .txt mark{background:rgba(199,146,234,.22);color:var(--kw);
+            border-radius:4px;padding:0 3px;font-weight:600}
+  .zh{color:var(--text);font-size:15px;margin-top:5px;opacity:.92;line-height:1.5}
+  .zh.pending{color:var(--muted);font-style:italic}
+  .txt{color:var(--muted);font-size:14px}
+  .buffer{padding:12px 20px;color:var(--muted);font-style:italic;
+          border-top:1px dashed var(--line);min-height:20px}
+
+  .right{display:flex;flex-direction:column;min-height:0;background:var(--panel)}
+  .right header{background:var(--panel2);padding:12px 18px;
+               border-bottom:1px solid var(--line);flex:none}
+  .kws{flex:1;overflow-y:auto;padding:0 14px 20px;min-height:0}
+  .kw{background:var(--panel2);border:1px solid var(--line);border-radius:10px;
+      padding:12px 14px;margin-bottom:10px}
+  .kw .term{color:var(--kw);font-weight:700;font-size:13px;margin-bottom:6px;
+            display:flex;align-items:center;gap:8px}
+  .kw .body{font-size:13px;color:var(--text)}
+  .kw .ctx{font-size:12px;color:var(--muted);margin-top:8px;padding-top:8px;
+           border-top:1px dashed var(--line)}
+  .kw.pending .body{color:var(--muted);font-style:italic}
+  .empty{color:var(--muted);font-size:13px;padding:12px 4px;text-align:center}
+  .err{color:var(--err)}
+</style>
+</head>
+<body>
+<header>
+  <span class="dot" id="dot"></span>
+  <h1>Meeting ASR</h1>
+  <span class="status" id="status">就绪</span>
+  <span class="spacer"></span>
+  <span class="status" id="model"></span>
+  <span class="status" id="meta"></span>
+</header>
+
+<div class="wrap">
+  <section class="left">
+    <div class="toolbar">
+      <button id="go">开始收听</button>
+      <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="autoscroll" checked>自动滚动</label>
+      <button id="stop" class="ghost" disabled>停止</button>
+      <button id="clear" class="ghost">清空</button>
+    </div>
+    <div class="transcript" id="transcript">
+      <div class="empty">正在连接…</div>
+    </div>
+    <div class="buffer" id="buffer"></div>
+  </section>
+
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const state = { ws: null, lines: new Map(), active: false };
+
+function setStatus(text, cls) {
+  $('status').textContent = text;
+  $('dot').className = 'dot ' + (cls || '');
+}
+
+function fmt(ts) {
+  if (!ts) return '';
+  const m = String(ts).match(/(\d+):(\d+):(\d+(?:\.\d+)?)/);
+  if (m) return String(+m[2]).padStart(2,'0') + ':' + m[3].padStart(5,'0');
+  return String(ts);
+}
+
+function renderLine(id, text, start) {
+  let el = document.getElementById('line-' + id);
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'line';
+    el.id = 'line-' + id;
+    el.innerHTML = '<span class="ts"></span><div class="body">'
+                 + '<div class="txt"></div><div class="zh pending">翻译中…</div></div>';
+    const ph = $('transcript').querySelector('.empty');
+    if (ph) ph.remove();
+    $('transcript').appendChild(el);
+    $('transcript').scrollTop = $('transcript').scrollHeight;
+  } else if ($('autoscroll').checked) {
+    $('transcript').scrollTop = $('transcript').scrollHeight;
+  }
+  el.querySelector('.ts').textContent = fmt(start);
+  el.querySelector('.txt').textContent = text;
+}
+
+function renderCorrection(id, fixed) {
+  // Replace the ASR text with the corrected version and flag it, so it is
+  // visible that the line was repaired rather than heard that way.
+  const el = document.getElementById('line-' + id);
+  if (!el) return;
+  const txtEl = el.querySelector('.txt');
+  txtEl.textContent = fixed;
+  txtEl.dataset.fixed = '1';
+  el.querySelector('.ts').textContent += ' ✎';
+}
+
+function renderTranslation(id, zh) {
+  const el = document.getElementById('line-' + id);
+  if (!el) return;
+  const zhEl = el.querySelector('.zh');
+  zhEl.classList.remove('pending');
+  zhEl.textContent = zh;
+  if ($('autoscroll').checked) {
+    $('transcript').scrollTop = $('transcript').scrollHeight;
+  }
+}
+
+function clearBoard() {
+  state.lines.clear();
+  $('transcript').innerHTML = '';
+  $('buffer').textContent = '';
+}
+
+function stopListening() {
+  if (state.ws) { state.ws.close(); state.ws = null; }
+  state.active = false;
+  $('go').disabled = false;
+  $('stop').disabled = true;
+  setStatus('已停止', '');
+}
+
+function startListening() {
+  if (state.active) return;
+  clearBoard();
+  state.active = true;
+  $('go').disabled = true;
+  $('stop').disabled = false;
+  setStatus('连接中…', 'run');
+
+  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  state.ws = ws;
+
+  ws.onopen = () => ws.send(JSON.stringify({}));
+
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.type === 'status') {
+      setStatus(m.msg || '聆听中', 'rec');
+    } else if (m.type === 'line') {
+      state.lines.set(m.id, m.text);
+      renderLine(m.id, m.text, m.start);
+    } else if (m.type === 'buffer') {
+      $('buffer').textContent = m.text;
+    } else if (m.type === 'correction') {
+      renderCorrection(m.id, m.text);
+    } else if (m.type === 'translation') {
+      renderTranslation(m.id, m.text);
+    } else if (m.type === 'error') {
+      setStatus('错误: ' + m.msg, 'err');
+      state.active = false;
+      $('go').disabled = false; $('stop').disabled = true;
+    } else if (m.type === 'done') {
+      $('buffer').textContent = '';
+    }
+  };
+
+  ws.onerror = () => { setStatus('连接失败', 'err'); state.active = false;
+                       $('go').disabled = false; $('stop').disabled = true; };
+  ws.onclose = () => {
+    if (state.active) setStatus('连接已断开', '');
+    state.active = false;
+    $('go').disabled = false; $('stop').disabled = true;
+  };
+}
+
+// Fill in model info from the server (config.yaml is the single source).
+(async () => {
+  try {
+    const d = await (await fetch('/api/defaults')).json();
+
+    const bits = [];
+    if (d.asr_model) bits.push('ASR: ' + d.asr_model);
+    if (d.llm_model) bits.push('LLM: ' + d.llm_model.split('/').pop());
+    bits.push('VAD: ' + (d.vad ? '开' : '关'));
+    if (!d.llm_configured) bits.push('⚠ 未配置 API key');
+    $('model').textContent = bits.join(' · ');
+  } catch (e) {
+    $('model').textContent = '配置读取失败';
+  }
+  // Auto-start: opening the page begins listening right away.
+  startListening();
+})();
+
+$('go').onclick = startListening;
+$('stop').onclick = stopListening;
+$('clear').onclick = () => { clearBoard(); if (!state.active) setStatus('就绪', ''); };
+window.addEventListener('beforeunload', () => { if (state.ws) state.ws.close(); });
+</script>
+</body>
+</html>

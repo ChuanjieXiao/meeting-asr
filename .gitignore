@@ -1,0 +1,21 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# Models are large (~600 MB each) and downloaded separately — see README
+models/
+
+# Compiled recorder binary (build from source, see README)
+tap-capture/tap-capture
+
+# Local secrets / config overrides
+.env
+config.local.yaml
+*.log
+
+# macOS
+.DS_Store
+
+# Test captures
+*.wav
