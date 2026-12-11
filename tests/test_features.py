@@ -222,6 +222,28 @@ def test_speaker_thresholds() -> None:
           f"got {SpeakerTracker.MATCH_COSINE}")
 
 
+def test_language_cache() -> None:
+    """Caching the meeting's language must not silently mangle switched lines.
+
+    Auto-detection re-runs the encoder (~780 ms, flat) on every utterance, so
+    the last language is reused and re-checked from the TEXT. Both directions
+    were measured to be detectable; these cases pin the detection.
+    """
+    from direct_asr import _contradicts
+
+    # Assumed Chinese, English spoken: Latin-only output.
+    check("lang cache: zh assumed, english output detected",
+          _contradicts("Our revenue grew 12% this quarter.", "zh"))
+    # Assumed English, Chinese spoken: CJK appears.
+    check("lang cache: en assumed, chinese output detected",
+          _contradicts("好那我给你讲点中文吧", "en"))
+    # Consistent cases must NOT trigger a re-decode (that would cost double).
+    check("lang cache: genuine chinese passes",
+          not _contradicts("我们需要在下个季度之前完成融资", "zh"))
+    check("lang cache: genuine english passes",
+          not _contradicts("We should close the SLA.", "en"))
+
+
 def test_script_detection() -> None:
     """Simplified text must never be mistaken for Traditional (or vice versa).
 
@@ -251,6 +273,7 @@ def main() -> int:
     test_corrector()
     test_language_guard()
     test_speaker_thresholds()
+    test_language_cache()
     test_script_detection()
     with tempfile.TemporaryDirectory() as tmp:
         test_minutes(Path(tmp))

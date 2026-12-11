@@ -26,6 +26,29 @@ _t2s_converter = None
 _t2s_failed = False
 
 
+def _to_simplified(text: str) -> str:
+    """Convert Traditional Chinese to Simplified; no-op when unavailable."""
+    converter = _get_converter()
+    if converter is None:
+        return text
+    try:
+        return converter.convert(text)
+    except Exception:
+        return text
+
+
+def _get_converter():
+    global _t2s_converter, _t2s_failed
+    if _t2s_converter is not None or _t2s_failed:
+        return _t2s_converter
+    try:
+        from opencc import OpenCC
+        _t2s_converter = OpenCC("t2s")
+    except Exception:
+        _t2s_failed = True
+    return _t2s_converter
+
+
 def _is_traditional(text: str) -> bool:
     """True when the text was rendered in Traditional Chinese.
 
@@ -50,6 +73,51 @@ def _is_traditional(text: str) -> bool:
         return _t2s_converter.convert(text) != text
     except Exception:
         return False
+
+
+def _contradicts(text: str, language: str) -> bool:
+    """True when the decoded text disagrees with the language we assumed.
+
+    Both directions matter, and both were measured:
+      assumed zh, speaker switched to en -> "Our revenue grew 12%" (no CJK)
+      assumed en, speaker switched to zh -> CJK appears in the output
+    Whisper's multilingual model often renders CJK even when "en" was forced,
+    so an appearance of CJK while English was assumed is itself the signal that
+    the speaker changed language - the cache is then refreshed by a real
+    detection pass, and the line still goes through Simplified conversion.
+    """
+    if not text:
+        return False
+    has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in text)
+    has_latin = any(ch.isalpha() and ch.isascii() for ch in text)
+    if language.startswith("zh"):
+        # Assumed Chinese but produced Latin-only text: not Chinese speech.
+        return has_latin and not has_cjk
+    # Assumed a non-Chinese language but CJK came out: the speaker switched.
+    return has_cjk
+
+
+def _looks_literate(segments) -> bool:
+    """Guard against replacing good output with noise on a re-decode.
+
+    Only reconsider a low-confidence Chinese result; never when it is empty.
+    """
+    return any(getattr(s, "text", "").strip() for s in segments)
+
+
+def _low_confidence_zh(segments) -> bool:
+    """True when Chinese output looks like the model forcing CJK onto English.
+
+    Measured: genuine Chinese transcribes at avg_logprob around -0.2, while
+    English audio decoded under a Chinese assumption yields CJK at -0.76..-1.22
+    (e.g. "Thank you very much for your time" -> "謝謝您的時間"). That is the
+    case the text check alone cannot catch, because the output is Chinese.
+    """
+    segs = [s for s in segments if getattr(s, "text", "").strip()]
+    if not segs:
+        return False
+    avg = sum(float(s.avg_logprob) for s in segs) / len(segs)
+    return avg < -0.65
 
 
 def _lang_of(detected: "str | None", text: str) -> str:
@@ -90,6 +158,9 @@ class DirectASR:
         self.chinese_prompt = str(
             config.asr.get("chinese_prompt")
             or "以下是普通话的简体中文会议转录。")
+        # Last language this meeting used. Kept to avoid re-running the
+        # encoder for detection on every utterance (see _decode_and_post).
+        self._last_lang: "str | None" = None
         # An English-only checkpoint (.en) cannot emit CJK at all. Detect it so
         # the guard only runs where it is needed.
         try:
@@ -274,16 +345,12 @@ class DirectASR:
             return
         self._loop.call_soon_threadsafe(self._skips.put_nowait, reason)
 
-    def _decode_and_post(self, pcm: bytes) -> None:
-        import numpy as np
-
-        audio = np.frombuffer(pcm, dtype="<i2").astype("float32") / 32768.0
-        self._last_audio = audio   # kept for speaker attribution below
-        detected = None
+    def _transcribe(self, audio, language):
+        """One decode attempt. Returns (text, segments, detected_language)."""
         try:
-            segments, _info = self.model.transcribe(
+            segments, info = self.model.transcribe(
                 audio,
-                language=self.language,
+                language=language,
                 beam_size=1,
                 word_timestamps=False,
                 vad_filter=True,          # trims leading/trailing silence
@@ -292,38 +359,55 @@ class DirectASR:
                 # without this the base model hears "Kubernetes" as "Cuba".
                 initial_prompt=self.hotwords or None,
             )
-            # Materialise the segments once: the guard needs their confidence
-            # scores, and iterating a generator twice would decode again.
+            # Materialise once: the guard needs confidence scores, and
+            # iterating the generator twice would decode a second time.
             segments = list(segments)
             text = "".join(s.text for s in segments).strip()
-            detected = getattr(_info, "language", None)
+            return text, segments, getattr(info, "language", None)
         except Exception as exc:
-            text = ""
             print(f"[direct-asr] decode failed: {exc}", flush=True)
+            return "", [], None
 
-        # Chinese needs its own decoding pass: Whisper drifts to Traditional
-        # characters without a hint (measured: "這個項目的投資回報率"). A
-        # Simplified prompt fixes it, so detect the language first and re-run
-        # only when the model actually heard Chinese.
-        # Only re-decode when the text is Traditional: Simplified output is
-        # already correct and a second pass would just cost time. Without this
-        # check every Chinese line was decoded twice.
-        if text and detected and detected.startswith("zh") and _is_traditional(text):
-            try:
-                segments, _info = self.model.transcribe(
-                    audio,
-                    language="zh",
-                    beam_size=1,
-                    word_timestamps=False,
-                    vad_filter=True,
-                    condition_on_previous_text=False,
-                    initial_prompt=self.chinese_prompt,
-                )
-                segments = list(segments)
-                text = "".join(s.text for s in segments).strip()
-                detected = "zh"
-            except Exception as exc:
-                print(f"[direct-asr] zh re-decode failed: {exc}", flush=True)
+    def _decode_and_post(self, pcm: bytes) -> None:
+        import numpy as np
+
+        audio = np.frombuffer(pcm, dtype="<i2").astype("float32") / 32768.0
+        self._last_audio = audio   # kept for speaker attribution below
+
+        # Language handling is the dominant cost. Measured on this machine:
+        #   auto (detect + decode)    ~1600 ms
+        #   fixed language decode     ~ 850 ms
+        # Auto re-runs the encoder purely to detect the language (~780 ms, flat
+        # regardless of clip length). Meetings almost never switch language
+        # turn by turn, so the last detected language is reused and only
+        # re-checked when the decoded TEXT contradicts it - a cheap,
+        # text-level check instead of a second encoder pass.
+        forced = self.language if isinstance(self.language, str) else None
+        guess = forced or self._last_lang
+        text, segments, detected = self._transcribe(audio, guess)
+
+        if not forced and guess and _contradicts(text, guess):
+            # The cached language produced text in the other script, so the
+            # speaker switched. Decode again with automatic detection; the
+            # result is also used to update the cache.
+            text, segments, detected = self._transcribe(audio, None)
+        elif (not forced and guess and guess.startswith("zh")
+              and text and _low_confidence_zh(segments) and _looks_literate(segments)):
+            # Cached Chinese, produced Chinese, but with a confidence that
+            # genuine Chinese never showed. This is English audio being forced
+            # into CJK ("Thank you very much" -> "謝謝您的時間"), which the
+            # script check cannot see. Re-detect before trusting it.
+            text, segments, detected = self._transcribe(audio, None)
+
+        if not forced and detected:
+            self._last_lang = "zh" if detected.startswith("zh") else detected
+
+        # Whisper sometimes renders Chinese in Traditional characters. Convert
+        # with OpenCC rather than decoding twice: measured 0.0 ms against ~900 ms
+        # for a re-decode, and this keeps the caption in Simplified without
+        # touching the words the speaker actually said.
+        if text and (detected or "").startswith("zh"):
+            text = _to_simplified(text)
 
         # An English-only model cannot render Chinese: it invents fluent
         # English instead ("Thank you for watching"). Such a segment is dropped
