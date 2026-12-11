@@ -284,6 +284,24 @@ async def stream_capture_to_asr(socket: WebSocket, watch: list[str],
         except Exception:
             return None
 
+    skipped_total = [0]
+
+    async def drain_skips() -> None:
+        """Tell the UI when audio was dropped for not being English.
+
+        The English-only model fabricates fluent English on Chinese input, so
+        those segments are discarded. Staying silent would look like the
+        microphone stopped working.
+        """
+        while True:
+            try:
+                reason = asr._skips.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            skipped_total[0] += 1
+            await send({"type": "skipped", "reason": reason,
+                        "count": skipped_total[0]})
+
     async def relay() -> None:
         """Push each decoded utterance with its speaker and figures."""
         async for item in asr.results():
@@ -302,6 +320,7 @@ async def stream_capture_to_asr(socket: WebSocket, watch: list[str],
             if info and info.is_new:
                 await send({"type": "roster", "speakers": tracker.roster()})
             asyncio.create_task(process_line(idx, text, info))
+            await drain_skips()
 
     try:
         # pump_task was already started above (before the model load) so that

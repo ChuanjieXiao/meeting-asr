@@ -179,10 +179,36 @@ def test_corrector() -> None:
               or "use THAT exact term" in MOD.Corrector.SYSTEM)
 
 
+def test_language_guard() -> None:
+    """Non-English audio must be dropped, real English must survive."""
+    from language_guard import looks_non_english
+
+    class _Seg:
+        def __init__(self, text: str, lp: float):
+            self.text = text
+            self.avg_logprob = lp
+
+    cases = [
+        # Real English. Short thanks-clips score low (-0.64) and must pass;
+        # discarding real speech is the costlier mistake.
+        ("english", [_Seg("Our revenue grew 12% this quarter.", -0.237)], False),
+        ("english short", [_Seg("Thanks.", -0.643)], False),
+        ("english thanks", [_Seg("Thank you for the update.", -0.285)], False),
+        # Chinese audio decoded by an English-only model: fabricated text.
+        ("chinese", [_Seg("Thank you for watching!", -0.919)], True),
+        ("chinese long", [_Seg("I hope you enjoy this video", -1.146)], True),
+        ("chinese tiny", [_Seg("Woman Jones.", -0.862)], True),
+    ]
+    for name, segs, expected in cases:
+        got, _ = looks_non_english(segs)
+        check(f"language guard: {name}", got == expected, f"got {got}")
+
+
 def main() -> int:
     from cfg_loader import config
     test_numbers()
     test_corrector()
+    test_language_guard()
     with tempfile.TemporaryDirectory() as tmp:
         test_minutes(Path(tmp))
     test_speakers(config)

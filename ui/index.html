@@ -444,6 +444,11 @@ function startListening() {
         zhEl.classList.add('nolllm');
         zhEl.textContent = '（未配置翻译）';
       }
+    } else if (m.type === 'skipped') {
+      // The model is English-only; non-English audio would be turned into
+      // invented English, so it is dropped. Show it, or the user thinks the
+      // microphone died.
+      setStatus('已跳过 ' + m.count + ' 段非英语音频', '');
     } else if (m.type === 'warning') {
       setStatus(m.msg || '警告', 'err');
     } else if (m.type === 'error') {

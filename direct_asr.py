@@ -48,6 +48,8 @@ class DirectASR:
         self._pending = bytearray()
         self._closed = threading.Event()
         self._results: "asyncio.Queue" = asyncio.Queue()
+        # Segments dropped for not being English, so the UI can say so once.
+        self._skips: "asyncio.Queue" = asyncio.Queue()
         self._last_audio = None
         # Trailing fragment carried to the next decode (see _decode_and_post).
         self._sticky = ""
@@ -205,6 +207,12 @@ class DirectASR:
         """Audio buffer most recently decoded, for speaker attribution."""
         return self._last_audio
 
+    def _post_skip(self, reason: str) -> None:
+        """Report a dropped (non-English) segment without emitting captions."""
+        if self._loop is None:
+            return
+        self._loop.call_soon_threadsafe(self._skips.put_nowait, reason)
+
     def _decode_and_post(self, pcm: bytes) -> None:
         import numpy as np
 
@@ -222,10 +230,23 @@ class DirectASR:
                 # without this the base model hears "Kubernetes" as "Cuba".
                 initial_prompt=self.hotwords or None,
             )
+            # Materialise the segments once: the guard needs their confidence
+            # scores, and iterating a generator twice would decode again.
+            segments = list(segments)
             text = "".join(s.text for s in segments).strip()
         except Exception as exc:
             text = ""
             print(f"[direct-asr] decode failed: {exc}", flush=True)
+        # The configured model is English-only. On Chinese audio it does not
+        # error - it invents fluent English ("Thank you for watching"). Emitting
+        # that would put confident fiction into the meeting record, so the
+        # segment is dropped and the reason is reported instead.
+        if text:
+            from language_guard import looks_non_english
+            skipped, reason = looks_non_english(segments)
+            if skipped:
+                self._post_skip(reason)
+                return
         if text:
             for sentence in self.split_sentences(text):
                 if self._sticky:
