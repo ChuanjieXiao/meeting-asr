@@ -204,6 +204,24 @@ def test_language_guard() -> None:
         check(f"language guard: {name}", got == expected, f"got {got}")
 
 
+def test_speaker_thresholds() -> None:
+    """One voice switching languages must not become several speakers.
+
+    Measured on a single voice alternating Chinese and English: short English
+    lines scored 0.23-0.48 against the same speaker, while another Chinese line
+    scored 0.72-0.84. A 1.2 s opening threshold let each short line create an
+    identity, and one person became six speakers in a real recording.
+    """
+    from speaker import SpeakerTracker
+
+    check("speaker: only long segments may open an identity",
+          SpeakerTracker.MIN_SEGMENT_TO_OPEN_S >= 2.0,
+          f"got {SpeakerTracker.MIN_SEGMENT_TO_OPEN_S}")
+    check("speaker: match threshold tolerates cross-language drift",
+          SpeakerTracker.MATCH_COSINE <= 0.45,
+          f"got {SpeakerTracker.MATCH_COSINE}")
+
+
 def test_script_detection() -> None:
     """Simplified text must never be mistaken for Traditional (or vice versa).
 
@@ -232,6 +250,7 @@ def main() -> int:
     test_numbers()
     test_corrector()
     test_language_guard()
+    test_speaker_thresholds()
     test_script_detection()
     with tempfile.TemporaryDirectory() as tmp:
         test_minutes(Path(tmp))

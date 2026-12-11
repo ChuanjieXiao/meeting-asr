@@ -62,7 +62,11 @@ class SpeakerTracker:
 
     MATCH_COSINE = 0.45
     # A segment must be at least this long before it may create an identity.
-    MIN_SEGMENT_TO_OPEN_S = 1.2
+    # A segment must be at least this long before it may create an identity.
+    # Raised from 1.2 s: across languages a single voice loses most of its
+    # separability under two seconds (measured 0.23-0.48 vs the same speaker),
+    # and a wrong extra speaker is more visible than a slightly late one.
+    MIN_SEGMENT_TO_OPEN_S = 2.0
     # Segments below this are too short to fingerprint at all.
     MIN_SEGMENT_S = 0.4
     MAX_SPEAKERS = 8
@@ -162,10 +166,14 @@ class SpeakerTracker:
                     self._names.append(name)
                     self._counts.append(0)
                     is_new = True
-                else:
-                    # Too short to fingerprint reliably (measured: 0.34-0.36
-                    # against the same speaker) or the cast is full: reuse the
-                    # closest identity instead of inventing a new one.
+                elif self._names:
+                    # Too short or too dissimilar to open a NEW identity.
+                    # Measured on one voice alternating languages: short
+                    # English lines score 0.23-0.48 against the same speaker,
+                    # lower than another Chinese line scores (0.72-0.84). With
+                    # a 1.2 s opening threshold those short lines each created a
+                    # speaker - one person became six in a real recording.
+                    # Reusing the closest identity keeps the cast honest.
                     name = self._closest_name(vec)
             if name:
                 idx = self._names.index(name)
