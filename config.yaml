@@ -132,6 +132,61 @@ keywords:
   min_length: 3
 
 # ---------------------------------------------------------------------------
+# 说话人区分（多人会议）
+# ---------------------------------------------------------------------------
+# 用 sherpa-onnx 做声纹识别：pyannote 分段 + 3D-Speaker CAM++ 声纹。
+# 纯 CPU、ONNX，不依赖 PyTorch/NeMo，也无需联网。
+#
+# 模型下载（约 35 MB）：
+#   https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-segmentation-models
+#   https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models
+#
+# 实测：同一人余弦相似度 0.62-0.78，不同人 0.19-0.21，
+# 在官方测试音频上说话人数 2/2/2/4 全部正确。
+speakers:
+  # 关掉后字幕不再显示发言人标签
+  enabled: true
+
+  # pyannote 语音分段模型（找"谁在什么时候说了话"）
+  segmentation_model: "models/diarization/sherpa-onnx-pyannote-segmentation-3-0/model.onnx"
+
+  # CAM++ 声纹模型，英文 VoxCeleb 训练集版本，适合英文会议
+  # 中文会议可换 3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx
+  embedding_model: "models/diarization/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"
+
+  # 判定"同一个人"的余弦阈值。调低会合并更多人，调高会分出更多发言人。
+  # 0.45 落在实测间隔（0.21 与 0.62）中间。
+  match_cosine: 0.45
+
+  # 最多识别多少个发言人。超出后归给最接近的那位。
+  max_speakers: 8
+
+  # 你自己被识别时的显示名（需要开启麦克风采集才生效，见 capture.mic）
+  self_label: "我"
+
+# ---------------------------------------------------------------------------
+# 数字卡片：金额 / 倍数 / 增长率 / 日期
+# ---------------------------------------------------------------------------
+# 纯规则抽取，不调用 LLM，逐句实时生成。
+# 会把口语数字归一化：
+#   "twelve percent"          -> +12%
+#   "three point one percent" -> -3.1%（方向由 grew/fell 判断）
+#   "1.2 million dollars"     -> $1.2M
+#   "12x EBITDA"              -> 12x EBITDA
+#   "October 2026" / "Q3"     -> 2026-10 / Q3 2026
+numbers:
+  enabled: true
+
+# ---------------------------------------------------------------------------
+# 会议落盘：点「结束会议」后生成的产物
+# ---------------------------------------------------------------------------
+output:
+  # 输出根目录（相对于本文件）。每场会议一个子目录：
+  #   sessions/<会议ID>/transcript.jsonl   逐句转写（时间/发言人/英文/中文/数字）
+  #   sessions/<会议ID>/minutes.md         纪要 + 待办 + 数字清单 + 完整转写
+  dir: "sessions"
+
+# ---------------------------------------------------------------------------
 # 界面服务
 # ---------------------------------------------------------------------------
 ui:

@@ -19,3 +19,14 @@ config.local.yaml
 
 # Test captures
 *.wav
+
+# Diarization models (~35 MB, download separately — see README)
+models/diarization/
+
+# Meeting output (transcripts contain real conversation content)
+sessions/
+
+# Ad-hoc experiment scripts kept local (cmp_fix.py once held a live API key;
+# one-off probes are not part of the product)
+cmp_*.py
+latmod.py

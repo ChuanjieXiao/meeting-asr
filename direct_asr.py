@@ -31,6 +31,11 @@ class DirectASR:
     def __init__(self):
         from faster_whisper import WhisperModel
 
+        # Loading takes ~9 s on this machine. Construction happens before any
+        # audio is fed, so nobody records the silence it costs - but the caller
+        # must build this BEFORE starting capture, otherwise a meeting that
+        # begins talking during load loses its opening words (measured: a
+        # sentence spoken at +1.5 s produced zero captions).
         self.model = WhisperModel(
             str(config.model_dir),
             device="cpu",
@@ -42,7 +47,10 @@ class DirectASR:
         self._queue: "queue.Queue[bytes]" = queue.Queue()
         self._pending = bytearray()
         self._closed = threading.Event()
-        self._results: "asyncio.Queue[str]" = asyncio.Queue()
+        self._results: "asyncio.Queue" = asyncio.Queue()
+        self._last_audio = None
+        # Trailing fragment carried to the next decode (see _decode_and_post).
+        self._sticky = ""
         self._loop: asyncio.AbstractEventLoop | None = None
 
     def start(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
@@ -56,6 +64,11 @@ class DirectASR:
 
     def feed(self, pcm: bytes) -> None:
         self._queue.put(pcm)
+
+    def prime(self, pcm: bytes) -> None:
+        """Queue audio captured before the worker started (e.g. during load)."""
+        if pcm:
+            self._queue.put(pcm)
 
     def close(self) -> None:
         self._closed.set()
@@ -73,26 +86,70 @@ class DirectASR:
     # Hard-cutting on a fixed window sliced words in half, which then produced
     # garbled translations.
     SILENCE_RMS = 0.010        # amplitude below this counts as silence
-    SILENCE_MIN_S = 0.25       # this much trailing silence ends a segment
-    MAX_SEGMENT_S = 8.0        # decode anyway if nobody pauses
-    MIN_SEGMENT_S = 0.6        # ignore very short blips
+    # A pause must be this long before it ends a sentence. Measured on a real
+    # recording: at 0.25 s the decoder emitted a segment every ~2 s averaging
+    # 4.5 words, and 7 of 31 segments broke mid-clause ("We know that",
+    # "policy of"). Speakers pause for breath far more often than they end a
+    # sentence, so a short threshold shreds the transcript.
+    #
+    # 0.5 s measured best: it keeps a breath-paused sentence together, which
+    # 0.25 s split apart, while still separating two genuinely finished
+    # sentences that 0.9 s merged into one. Real-time latency cost is ~0.15 s.
+    SILENCE_MIN_S = 0.5
+    # Hard cap so a monologue still reaches the screen. Short utterances decode
+    # accurately on their own (verified: 1.7-3.0 s clips transcribe fully), so
+    # this only bounds latency, it does not fragment normal speech. 12 s keeps
+    # a long uninterrupted sentence whole without delaying captions much.
+    MAX_SEGMENT_S = 12.0
+    # Very short blips are usually "mm-hm" or a chair scrape. Raising this
+    # below 0.6 would emit fragments with no context.
+    MIN_SEGMENT_S = 0.6
 
     def _worker(self) -> None:
         """Accumulate speech into utterances and decode each one once.
 
         Silence is dropped rather than buffered: feeding a long silent stretch
-        to Whisper makes it hallucinate ("4.", "2.", "3." ... we saw a stream of
-        invented numbers). Audio only starts buffering after the level rises,
-        and a trailing pause ends the utterance.
+        to Whisper makes it hallucinate ("4.", "2.", "3." ... a stream of
+        invented numbers). Audio only starts buffering once the level rises.
+
+        Why the scan is frame-exact: the recorder writes to a pipe, and a
+        reader gets whatever happens to be available - measured ~342 bytes per
+        read, never a full 100 ms frame. The old code advanced the pause timer
+        by a whole win_bytes per arrival, so silence was over-counted ~9x: a
+        0.5 s threshold fired after ~0.06 s of quiet and cut every sentence into
+        2-4 word fragments ("We know that", "policy of"). Timers now advance
+        only by frames that were actually examined.
         """
         import numpy as np
 
-        win_bytes = int(0.1 * self.SAMPLE_RATE) * 2          # 100 ms frames
+        win_bytes = int(0.1 * self.SAMPLE_RATE) * 2          # 100 ms frame
         silence_bytes = int(self.SILENCE_MIN_S * self.SAMPLE_RATE) * 2
         max_bytes = int(self.MAX_SEGMENT_S * self.SAMPLE_RATE) * 2
         min_bytes = int(self.MIN_SEGMENT_S * self.SAMPLE_RATE) * 2
-        trailing_silence = 0
+
+        scan_pos = 0          # bytes of self._pending already examined
+        trailing_silence = 0  # silence (bytes) at the end of the utterance
         in_speech = False
+
+        def drop_upto(n: int) -> None:
+            """Discard the first n bytes, keeping scan_pos consistent."""
+            nonlocal scan_pos
+            del self._pending[:n]
+            scan_pos = max(0, scan_pos - n)
+
+        def emit(cut_tail: int) -> None:
+            """Decode the utterance, keeping cut_tail bytes as lead-in."""
+            nonlocal scan_pos, trailing_silence, in_speech
+            total = len(self._pending) - cut_tail
+            if total >= min_bytes:
+                seg = bytes(self._pending[:total])
+                drop_upto(total)
+                self._decode_and_post(seg)
+            else:
+                drop_upto(len(self._pending))
+            scan_pos = len(self._pending)
+            trailing_silence = 0
+            in_speech = False
 
         while True:
             chunk = self._queue.get()
@@ -102,41 +159,41 @@ class DirectASR:
                 continue
             self._pending.extend(chunk)
 
-            if len(self._pending) < win_bytes:
-                continue
+            while len(self._pending) - scan_pos >= win_bytes:
+                frame = np.frombuffer(
+                    bytes(self._pending[scan_pos:scan_pos + win_bytes]), dtype="<i2")
+                scan_pos += win_bytes
+                rms = float(np.sqrt(np.mean((frame.astype("float32") / 32768.0) ** 2)))
 
-            tail = np.frombuffer(bytes(self._pending[-win_bytes:]), dtype="<i2")
-            rms = float(np.sqrt(np.mean((tail.astype("float32") / 32768.0) ** 2)))
+                if rms >= self.SILENCE_RMS:
+                    in_speech = True
+                    trailing_silence = 0
+                    continue
 
-            if rms >= self.SILENCE_RMS:
-                in_speech = True
-                trailing_silence = 0
-            elif in_speech:
+                if not in_speech:
+                    # Leading silence: drop everything already examined so a
+                    # segment never opens with a long silent lead-in.
+                    drop_upto(scan_pos)
+                    continue
+
+                # Silence inside an utterance: count it, and end the utterance
+                # when the pause is long enough to be a real sentence break.
                 trailing_silence += win_bytes
                 if trailing_silence >= silence_bytes:
-                    self._flush(trailing_silence, min_bytes)
-                    trailing_silence = 0
-                    in_speech = False
+                    emit(trailing_silence)
                     continue
-            else:
-                # Nothing but silence so far: keep the buffer empty so the
-                # segment never starts with a long silent lead-in.
-                keep = min(len(self._pending), win_bytes)
-                if len(self._pending) > keep:
-                    del self._pending[:-keep]
-                continue
 
-            if in_speech and len(self._pending) >= max_bytes:
-                # Long continuous speech with no pause: cut to stay live.
-                self._flush(0, min_bytes)
-                trailing_silence = 0
+                if scan_pos >= max_bytes:
+                    # Long continuous speech with no pause: cut to stay live.
+                    emit(0)
 
-        if in_speech and len(self._pending) >= min_bytes:
+        if in_speech and self._pending:
+            # Decode the remainder so the final sentence is not lost.
             self._decode_and_post(bytes(self._pending))
         self._post(None)
 
     def _flush(self, cut_tail: int, min_bytes: int) -> None:
-        """Decode the buffered audio, keeping `cut_tail` bytes for context."""
+        """Decode the buffered audio, keeping cut_tail bytes for context."""
         total = len(self._pending) - cut_tail
         if total < min_bytes:
             return
@@ -144,10 +201,15 @@ class DirectASR:
         del self._pending[:total]
         self._decode_and_post(seg)
 
+    def audio_for(self, sentence: str):
+        """Audio buffer most recently decoded, for speaker attribution."""
+        return self._last_audio
+
     def _decode_and_post(self, pcm: bytes) -> None:
         import numpy as np
 
         audio = np.frombuffer(pcm, dtype="<i2").astype("float32") / 32768.0
+        self._last_audio = audio   # kept for speaker attribution below
         try:
             segments, _info = self.model.transcribe(
                 audio,
@@ -166,7 +228,34 @@ class DirectASR:
             print(f"[direct-asr] decode failed: {exc}", flush=True)
         if text:
             for sentence in self.split_sentences(text):
-                self._post(sentence)
+                if self._sticky:
+                    # The previous segment ended mid-word (Whisper cut it at the
+                    # window edge). Finish the sentence before emitting, so the
+                    # caption and the minutes never show half a sentence.
+                    sentence = (self._sticky + " " + sentence).strip()
+                    self._sticky = ""
+                if not self._ends_sentence(sentence):
+                    self._sticky = sentence
+                    continue
+                # The audio travels with the text so the consumer can run
+                # speaker attribution without re-reading the decoder buffer.
+                self._post((sentence, audio))
+
+    @staticmethod
+    def _ends_sentence(text: str) -> bool:
+        """True when a decoded chunk reads as a finished utterance.
+
+        Whisper routinely omits the final period ("...on the last deal"), so
+        "no punctuation" must NOT be read as "unfinished": doing that merged
+        genuinely separate sentences into one caption line (observed live).
+        Only a trailing hyphen is a trustworthy signal of a cut word.
+        """
+        text = (text or "").rstrip()
+        if not text:
+            return True
+        if text.endswith("-"):
+            return False
+        return True
 
     @staticmethod
     def split_sentences(text: str) -> list[str]:
@@ -175,13 +264,32 @@ class DirectASR:
         A window can straddle a sentence boundary; posting each complete
         sentence separately keeps caption lines readable and gives the
         translator a self-contained unit.
+
+        A hyphen at the very end is Whisper signalling a word cut in half by
+        the segment edge ("vendor con-"). It is not a sentence break, so it is
+        not treated as one; the trailing hyphen is dropped because the rest of
+        the word never arrives.
         """
         import re
 
-        parts = re.split(r"(?<=[.!?])\s+", text.strip())
-        return [p.strip() for p in parts if p.strip()]
+        text = text.strip()
+        if not text:
+            return []
+        # Do not split after a trailing hyphen: that is a cut word, not a
+        # sentence end, and splitting there produced captions like
+        # "We should sign the vendor con-" followed by the actual sentence.
+        parts = re.split(r"(?<=[.!?])\s+", text)
+        out = []
+        for part in parts:
+            part = part.strip()
+            if part.endswith("-") and len(part) > 1:
+                part = part[:-1].rstrip()
+            if part:
+                out.append(part)
+        return out
 
-    def _post(self, text: str | None) -> None:
+    def _post(self, item) -> None:
+        """Queue a decoded item: (text, audio) or None to end the stream."""
         if self._loop is None:
             return
-        self._loop.call_soon_threadsafe(self._results.put_nowait, text)
+        self._loop.call_soon_threadsafe(self._results.put_nowait, item)

@@ -56,6 +56,8 @@ class Translator:
         if hit is not None:
             return hit
         if not self.available():
+            # Not configured: an empty result (plus one UI notice) is correct;
+            # previously the UI spun on "翻译中…" indefinitely.
             return ""
 
         body = {
@@ -82,8 +84,11 @@ class Translator:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 payload = json.loads(resp.read())
             out = (payload["choices"][0]["message"].get("content") or "").strip()
-        except Exception as exc:
-            return f"(翻译失败: {exc})"
+        except Exception:
+            # Return empty rather than an error string: embedding "(翻译失败: ...)"
+            # into the caption put a stack-trace fragment under every sentence.
+            # The caller reports the condition once via its own message type.
+            return ""
 
         with self._lock:
             self._cache[text] = out

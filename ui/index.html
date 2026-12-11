@@ -28,9 +28,9 @@
   .status{color:var(--muted);font-size:13px}
   .spacer{flex:1}
 
-  .wrap{display:grid;grid-template-columns:minmax(0,1fr);
+  .wrap{display:grid;grid-template-columns:minmax(0,1fr) 340px;
         height:calc(100vh - 57px);overflow:hidden}
-  @media(max-width:900px){.wrap{grid-template-columns:1fr;grid-template-rows:1fr auto}}
+  @media(max-width:1000px){.wrap{grid-template-columns:1fr;grid-template-rows:1fr 40vh}}
 
   .left{display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--line)}
   .toolbar{display:flex;gap:10px;align-items:center;padding:12px 20px;
@@ -45,6 +45,14 @@
          padding:8px 16px;font:inherit;font-weight:600;cursor:pointer}
   button:disabled{opacity:.45;cursor:not-allowed}
   button.ghost{background:transparent;color:var(--text);border:1px solid var(--line)}
+
+  .dirbar{display:flex;gap:9px;align-items:center;padding:9px 20px;
+          border-bottom:1px solid var(--line);background:var(--panel);flex-wrap:wrap}
+  .dirbar label{font-size:12px;color:var(--muted);flex:none}
+  .dirbar input[type=text]{flex:1;min-width:260px;font-size:13px}
+  .dirhint{font-size:11.5px;color:var(--muted);flex-basis:100%;padding-left:2px}
+  .dirhint.ok{color:var(--ok)}
+  .dirhint.bad{color:var(--err)}
 
   .transcript{flex:1;overflow-y:auto;padding:20px;min-height:0}
   .line{padding:10px 0;border-bottom:1px solid var(--line);display:flex;gap:12px}
@@ -74,6 +82,42 @@
   .kw.pending .body{color:var(--muted);font-style:italic}
   .empty{color:var(--muted);font-size:13px;padding:12px 4px;text-align:center}
   .err{color:var(--err)}
+
+  /* speaker chips on caption lines */
+  .spk{display:inline-block;font-size:11px;font-weight:700;padding:1px 7px;
+       border-radius:999px;margin-right:7px;vertical-align:1px;
+       background:rgba(79,140,255,.16);color:var(--accent);cursor:pointer}
+  .spk.s0{background:rgba(79,140,255,.16);color:#4f8cff}
+  .spk.s1{background:rgba(53,199,110,.16);color:#35c76e}
+  .spk.s2{background:rgba(240,180,41,.18);color:#d99b12}
+  .spk.s3{background:rgba(199,146,234,.20);color:#a56fd0}
+  .spk.s4{background:rgba(239,83,80,.16);color:#e05552}
+  .spk.s5{background:rgba(0,180,180,.18);color:#0a9a9a}
+  .spk.self{background:rgba(255,255,255,.14);color:var(--text)}
+  /* figures bolded inline: the reader scans a long caption for numbers */
+  .txt b.fig{background:rgba(240,180,41,.22);color:var(--text);font-weight:700;
+             border-radius:3px;padding:0 2px}
+  .zh.pending{color:var(--muted);font-style:italic}
+  .zh.nolllm{color:var(--muted);font-style:italic;font-size:13px}
+
+  /* right rail */
+  .right{display:flex;flex-direction:column;min-height:0;background:var(--panel);
+         border-left:1px solid var(--line)}
+  .right .tabs{display:flex;gap:4px;padding:10px 12px;border-bottom:1px solid var(--line);
+                background:var(--panel2);flex:none}
+  .right .tabs button{flex:1;background:transparent;color:var(--muted);
+      border:1px solid transparent;border-radius:7px;padding:6px 8px;
+      font-size:12.5px;font-weight:600}
+  .right .tabs button.on{background:var(--panel);color:var(--text);border-color:var(--line)}
+  .pane{flex:1;overflow-y:auto;padding:12px;min-height:0;display:none}
+  .pane.on{display:block}
+  .rowspk{display:flex;align-items:center;gap:8px;padding:7px 4px;font-size:13px;
+          border-bottom:1px solid var(--line)}
+  .rowspk .n{color:var(--muted);font-size:12px;margin-left:auto}
+  .endbar{padding:10px 12px;border-top:1px solid var(--line);background:var(--panel2);flex:none}
+  .endbar button{width:100%;background:var(--err)}
+  .result{font-size:12px;color:var(--muted);margin-top:8px;line-height:1.5}
+  .result a{color:var(--accent)}
 </style>
 </head>
 <body>
@@ -94,17 +138,33 @@
       <button id="stop" class="ghost" disabled>停止</button>
       <button id="clear" class="ghost">清空</button>
     </div>
+    <div class="dirbar">
+      <label for="outDir">纪要保存目录</label>
+      <input type="text" id="outDir" placeholder="例如 ~/Documents/Meetings（留空则用默认 sessions/）">
+      <button id="saveDir" class="ghost">保存</button>
+      <span class="dirhint" id="dirHint"></span>
+    </div>
     <div class="transcript" id="transcript">
       <div class="empty">正在连接…</div>
     </div>
     <div class="buffer" id="buffer"></div>
   </section>
 
+  <aside class="right">
+    <div class="tabs">
+      <button class="on" id="tab-spk">发言人 <span id="spkCount"></span></button>
+    </div>
+    <div class="pane on" id="pane-spk"></div>
+    <div class="endbar">
+      <button id="endBtn">结束会议并生成纪要</button>
+      <div class="result" id="endResult"></div>
+    </div>
+  </aside>
 </div>
 
 <script>
 const $ = (id) => document.getElementById(id);
-const state = { ws: null, lines: new Map(), active: false };
+const state = { ws: null, lines: new Map(), active: false, roster: [] };
 
 function setStatus(text, cls) {
   $('status').textContent = text;
@@ -118,14 +178,26 @@ function fmt(ts) {
   return String(ts);
 }
 
-function renderLine(id, text, start) {
+function spkClass(spk) {
+  // Speaker ids arrive as "self", "S1"/"S2"... or "?". Map to a stable colour
+  // so the same person keeps the same chip colour for the whole meeting.
+  if (spk === 'self') return 'spk self';
+  const m = String(spk || '').match(/^S?(\d+)$/);
+  if (m) return 'spk s' + ((parseInt(m[1], 10) - 1) % 6);
+  return 'spk';
+}
+
+function renderLine(id, text, start, spkId, spkLabel) {
   let el = document.getElementById('line-' + id);
   if (!el) {
     el = document.createElement('div');
     el.className = 'line';
     el.id = 'line-' + id;
+    // The caption text lives in its own node so highlighting can rewrite it
+    // repeatedly without touching the speaker chip or the translation.
     el.innerHTML = '<span class="ts"></span><div class="body">'
-                 + '<div class="txt"></div><div class="zh pending">翻译中…</div></div>';
+                 + '<div class="txt"><span class="spk"></span><span class="en"></span></div>'
+                 + '<div class="zh pending">翻译中…</div></div>';
     const ph = $('transcript').querySelector('.empty');
     if (ph) ph.remove();
     $('transcript').appendChild(el);
@@ -134,18 +206,90 @@ function renderLine(id, text, start) {
     $('transcript').scrollTop = $('transcript').scrollHeight;
   }
   el.querySelector('.ts').textContent = fmt(start);
-  el.querySelector('.txt').textContent = text;
+  const chip = el.querySelector('.spk');
+  if (spkLabel && spkLabel !== '发言人 ?') {
+    chip.className = spkClass(spkId);
+    chip.textContent = spkLabel;
+  } else {
+    chip.className = '';
+    chip.textContent = '';
+  }
+  renderEnglish(el, text, null);
 }
 
-function renderCorrection(id, fixed) {
-  // Replace the ASR text with the corrected version and flag it, so it is
-  // visible that the line was repaired rather than heard that way.
+function renderEnglish(el, text, spans) {
+  // Rewrites only the English body; spans are [start,end] offsets into text.
+  const en = el.querySelector('.en');
+  if (!en) return;
+  el.dataset.en = text;
+  en.innerHTML = '';
+  if (!spans || !spans.length) {
+    en.textContent = text;
+    return;
+  }
+  let pos = 0;
+  for (const span of spans) {
+    const start = span[0], end = span[1];
+    if (start < pos || start >= end || end > text.length) continue;
+    if (start > pos) en.appendChild(document.createTextNode(text.slice(pos, start)));
+    const b = document.createElement('b');
+    b.className = 'fig';
+    b.textContent = text.slice(start, end);
+    en.appendChild(b);
+    pos = end;
+  }
+  if (pos < text.length) en.appendChild(document.createTextNode(text.slice(pos)));
+}
+
+function renderNumbers(id, spans) {
   const el = document.getElementById('line-' + id);
   if (!el) return;
-  const txtEl = el.querySelector('.txt');
-  txtEl.textContent = fixed;
-  txtEl.dataset.fixed = '1';
-  el.querySelector('.ts').textContent += ' ✎';
+  renderEnglish(el, el.dataset.en || '', spans || []);
+}
+
+function renderRoster(speakers) {
+  const pane = $('pane-spk');
+  if (!pane) return;
+  pane.innerHTML = '';
+  const list = speakers || state.roster || [];
+  state.roster = list;
+  if (!list.length) {
+    pane.innerHTML = '<div class="empty">尚未识别到发言人</div>';
+  } else {
+    for (const s of list) {
+      const row = document.createElement('div');
+      row.className = 'rowspk';
+      const chip = document.createElement('span');
+      chip.className = spkClass(s.id);
+      chip.textContent = s.label;
+      const n = document.createElement('span');
+      n.className = 'n';
+      n.textContent = s.utterances + ' 条';
+      row.appendChild(chip);
+      row.appendChild(n);
+      pane.appendChild(row);
+    }
+  }
+  updateCounts();
+}
+
+function updateCounts() {
+  const nSpk = $('pane-spk').querySelectorAll('.rowspk').length;
+  const el = $('spkCount');
+  if (el) el.textContent = nSpk ? '(' + nSpk + ')' : '';
+}
+
+function renderCorrection(id, fixed, spans) {
+  // Replace the ASR text with the corrected version and flag it, so it is
+  // visible that the line was repaired rather than heard that way.
+  // Spans come with the message because offsets into the raw text are invalid
+  // once the sentence has been rewritten.
+  const el = document.getElementById('line-' + id);
+  if (!el) return;
+  renderEnglish(el, fixed, spans || []);
+  el.dataset.fixed = '1';
+  const ts = el.querySelector('.ts');
+  if (!ts.textContent.includes('✎')) ts.textContent += ' ✎';
 }
 
 function renderTranslation(id, zh) {
@@ -163,6 +307,91 @@ function clearBoard() {
   state.lines.clear();
   $('transcript').innerHTML = '';
   $('buffer').textContent = '';
+  state.roster = [];
+  $('pane-spk').innerHTML = '<div class="empty">尚未识别到发言人</div>';
+  updateCounts();
+}
+
+// ---- output directory ----
+async function loadOutDir() {
+  try {
+    const d = await (await fetch('/api/output_dir')).json();
+    // Show the configured value; empty means "use the default sessions/".
+    $('outDir').value = (d.dir && d.dir !== 'sessions') ? d.dir : '';
+    $('outDir').placeholder = '留空则用默认：' + d.resolved;
+    let hint = '默认写入 ' + d.resolved;
+    if (d.active) hint = '本场会议正在写入 ' + d.active;
+    $('dirHint').textContent = hint;
+    $('dirHint').className = 'dirhint';
+  } catch (e) {
+    $('dirHint').textContent = '读取保存目录失败';
+    $('dirHint').className = 'dirhint bad';
+  }
+}
+
+async function saveOutDir() {
+  const btn = $('saveDir');
+  const raw = $('outDir').value.trim();
+  btn.disabled = true;
+  $('dirHint').textContent = '正在校验并保存…';
+  $('dirHint').className = 'dirhint';
+  try {
+    const r = await fetch('/api/output_dir', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({dir: raw}),
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      $('dirHint').textContent = d.error || '保存失败';
+      $('dirHint').className = 'dirhint bad';
+      return;
+    }
+    let msg = '已保存：' + d.resolved;
+    // A moved transcript means the running meeting followed the new folder.
+    if (d.moved && d.moved.moved) msg += '（本场已写入的转写已迁移到新目录）';
+    else if (d.moved) msg += '（本场会议将写入此目录）';
+    $('dirHint').textContent = msg;
+    $('dirHint').className = 'dirhint ok';
+  } catch (e) {
+    $('dirHint').textContent = '保存失败: ' + e;
+    $('dirHint').className = 'dirhint bad';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function endMeeting() {
+  const btn = $('endBtn');
+  // Ending a meeting runs the LLM over the whole transcript, which measured
+  // 8+ seconds on a 56-line record. Without a busy state the button looked
+  // dead while the request was in flight.
+  btn.disabled = true;
+  const original = btn.textContent;
+  btn.textContent = '正在生成纪要…';
+  $('endResult').textContent = '正在生成纪要（长会议可能需要十几秒）…';
+  try {
+    const r = await fetch('/api/end', {method: 'POST'});
+    const d = await r.json();
+    if (!d.ok) {
+      $('endResult').innerHTML = '<span class="err">' + (d.error || '失败') + '</span>';
+      btn.disabled = false;
+      btn.textContent = original;
+      return;
+    }
+    setStatus('已结束，纪要已生成', 'ok');
+    const note = d.llm_summary ? '' : '（未配置 LLM，纪要为机械统计）';
+    $('endResult').innerHTML =
+      '已生成 ' + d.lines + ' 条转写、' + d.figures + ' 个数字 ' + note +
+      '<br><a href="file://' + d.minutes + '" target="_blank">打开纪要</a>' +
+      '<br><span style="font-size:11px">' + d.dir + '</span>';
+    btn.textContent = '已结束';
+    state.active = false;
+  } catch (e) {
+    $('endResult').innerHTML = '<span class="err">请求失败: ' + e + '</span>';
+    btn.disabled = false;
+    btn.textContent = original;
+  }
 }
 
 function stopListening() {
@@ -184,7 +413,9 @@ function startListening() {
   const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
   state.ws = ws;
 
-  ws.onopen = () => ws.send(JSON.stringify({}));
+  // The folder is fixed when the meeting starts; changing it later moves the
+  // transcript via /api/output_dir rather than silently splitting the record.
+  ws.onopen = () => ws.send(JSON.stringify({output_dir: $('outDir').value.trim()}));
 
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
@@ -192,13 +423,29 @@ function startListening() {
       setStatus(m.msg || '聆听中', 'rec');
     } else if (m.type === 'line') {
       state.lines.set(m.id, m.text);
-      renderLine(m.id, m.text, m.start);
+      renderLine(m.id, m.text, m.start, m.speaker, m.speaker_label);
+    } else if (m.type === 'numbers') {
+      renderNumbers(m.id, m.highlights);
+    } else if (m.type === 'roster') {
+      renderRoster(m.speakers);
     } else if (m.type === 'buffer') {
       $('buffer').textContent = m.text;
     } else if (m.type === 'correction') {
-      renderCorrection(m.id, m.text);
+      renderCorrection(m.id, m.text, m.highlights);
     } else if (m.type === 'translation') {
       renderTranslation(m.id, m.text);
+    } else if (m.type === 'translation_unavailable') {
+      // No API key or the call failed: say so once per line instead of
+      // leaving the caption stuck on "翻译中…" forever.
+      const el = document.getElementById('line-' + m.id);
+      if (el) {
+        const zhEl = el.querySelector('.zh');
+        zhEl.classList.remove('pending');
+        zhEl.classList.add('nolllm');
+        zhEl.textContent = '（未配置翻译）';
+      }
+    } else if (m.type === 'warning') {
+      setStatus(m.msg || '警告', 'err');
     } else if (m.type === 'error') {
       setStatus('错误: ' + m.msg, 'err');
       state.active = false;
@@ -238,6 +485,10 @@ function startListening() {
 $('go').onclick = startListening;
 $('stop').onclick = stopListening;
 $('clear').onclick = () => { clearBoard(); if (!state.active) setStatus('就绪', ''); };
+$('endBtn').onclick = endMeeting;
+$('saveDir').onclick = saveOutDir;
+$('outDir').addEventListener('keydown', (e) => { if (e.key === 'Enter') saveOutDir(); });
+loadOutDir();
 window.addEventListener('beforeunload', () => { if (state.ws) state.ws.close(); });
 </script>
 </body>
