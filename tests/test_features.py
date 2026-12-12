@@ -222,6 +222,36 @@ def test_speaker_thresholds() -> None:
           f"got {SpeakerTracker.MATCH_COSINE}")
 
 
+def test_mic_bleed() -> None:
+    """Microphone bleed from speakers must be recognised, real speech kept.
+
+    Measured on a real stereo recording with speakers (not headphones): while
+    the remote side played, the microphone carried 0.16-0.53x of the left
+    channel's energy (median 0.24). The threshold sits above that range.
+    """
+    import numpy as np
+    from direct_asr import DirectASR
+
+    dsr = DirectASR(channel="self")
+    levels = [0.02, 0.10, 0.20]
+    # Bleed: microphone well below the remote level.
+    for remote in levels:
+        quiet = (np.ones(1600, dtype=np.float32) * remote * 0.25)
+        dsr.remote_level[0] = remote
+        check(f"mic bleed: {remote:.2f} remote -> bleed",
+              dsr._is_bleed(quiet))
+    # Real speech: microphone at or above the remote level.
+    for remote in levels:
+        loud = (np.ones(1600, dtype=np.float32) * remote * 1.5)
+        dsr.remote_level[0] = remote
+        check(f"mic bleed: {remote:.2f} remote -> not bleed",
+              not dsr._is_bleed(loud))
+    # Remote silent: never treat the microphone as bleed.
+    dsr.remote_level[0] = 0.0
+    check("mic bleed: remote silent keeps speech",
+          not dsr._is_bleed(np.ones(1600, dtype=np.float32) * 0.01))
+
+
 def test_language_cache() -> None:
     """Caching the meeting's language must not silently mangle switched lines.
 
@@ -273,6 +303,7 @@ def main() -> int:
     test_corrector()
     test_language_guard()
     test_speaker_thresholds()
+    test_mic_bleed()
     test_language_cache()
     test_script_detection()
     with tempfile.TemporaryDirectory() as tmp:

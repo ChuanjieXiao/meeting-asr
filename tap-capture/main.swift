@@ -107,7 +107,94 @@ final class StdoutSink: SampleSink {
     func finish() {}
 }
 
-// MARK: - Conversion: downmix to mono, resample to 16 kHz, emit int16
+// MARK: - Conversion: resample to 16 kHz, emit interleaved stereo int16
+//
+// Channel layout downstream: channel 0 = system audio (the other people),
+// channel 1 = microphone (you). Keeping them separate is what lets the
+// pipeline label "我" without knowing anything about voice fingerprints.
+
+final class MicState {
+    let srcRate: Double
+    let channels: Int
+    let bytesPerSample: Int
+    let isFloat: Bool
+    // Latest resampled mono block, handed to CaptureState on each tap callback.
+    private var pending: [Float] = []
+    private let lock = NSLock()
+    var frames: UInt64 = 0
+    var peak: Float = 0
+
+    init(srcRate: Double, channels: Int, bytesPerSample: Int, isFloat: Bool) {
+        self.srcRate = srcRate > 0 ? srcRate : 48000
+        self.channels = max(1, channels)
+        self.bytesPerSample = bytesPerSample
+        self.isFloat = isFloat
+    }
+
+    func readSample(_ base: UnsafePointer<UInt8>, _ offset: Int) -> Float {
+        if isFloat && bytesPerSample == 4 {
+            return UnsafeRawPointer(base + offset).load(as: Float32.self)
+        } else if isFloat && bytesPerSample == 8 {
+            return Float(UnsafeRawPointer(base + offset).load(as: Double.self))
+        } else if bytesPerSample == 2 {
+            return Float(UnsafeRawPointer(base + offset).load(as: Int16.self)) / 32768.0
+        } else if bytesPerSample == 4 {
+            return Float(UnsafeRawPointer(base + offset).load(as: Int32.self)) / 2147483648.0
+        }
+        return 0
+    }
+
+    func consume(_ ablPtr: UnsafePointer<AudioBufferList>, frameCount: Int) {
+        guard frameCount > 0 else { return }
+        let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: ablPtr))
+        guard abl.count > 0, abl[0].mData != nil else { return }
+        let interleaved = abl.count == 1
+        var mono = [Float](repeating: 0, count: frameCount)
+        for f in 0..<frameCount {
+            var sum: Float = 0
+            if interleaved {
+                let base = abl[0].mData!.assumingMemoryBound(to: UInt8.self)
+                for c in 0..<channels { sum += readSample(base, (f * channels + c) * bytesPerSample) }
+                sum /= Float(channels)
+            } else {
+                var used: Float = 0
+                for c in 0..<abl.count {
+                    guard let d = abl[c].mData else { continue }
+                    sum += readSample(d.assumingMemoryBound(to: UInt8.self), f * bytesPerSample)
+                    used += 1
+                }
+                sum /= max(1, used)
+            }
+            mono[f] = sum
+            if abs(sum) > peak { peak = abs(sum) }
+        }
+        // Resample to 16 kHz with a simple linear interpolation, matching the
+        // tap path so both channels land on the same timeline.
+        var out = [Float]()
+        out.reserveCapacity(Int(Double(frameCount) * 16000 / srcRate) + 2)
+        var phase = 0.0
+        var i = 0
+        while i < frameCount {
+            let a = mono[i]
+            let b = (i + 1 < frameCount) ? mono[i + 1] : a
+            out.append(a + (b - a) * Float(phase))
+            phase += srcRate / 16000
+            while phase >= 1.0 { phase -= 1.0; i += 1 }
+        }
+        lock.lock()
+        frames &+= UInt64(frameCount)
+        pending = out
+        lock.unlock()
+    }
+
+    /// Takes and clears the most recent block.
+    func takePending() -> [Float] {
+        lock.lock(); defer { lock.unlock() }
+        let p = pending
+        pending = []
+        return p
+    }
+}
 
 final class CaptureState {
     let srcRate: Double
@@ -116,12 +203,16 @@ final class CaptureState {
     let bytesPerSample: Int
     let isFloat: Bool
     let writer: SampleSink
+    // When present, a second channel is interleaved into the output.
+    var mic: MicState?
 
     private var phase: Double = 0
+    private var micPhase: Double = 0
     private let lock = NSLock()
     var frames: UInt64 = 0
     var samplesOut: UInt64 = 0
     var peak: Float = 0
+    var micPeak: Float = 0
 
     init(srcRate: Double, channels: Int, bytesPerSample: Int, isFloat: Bool, writer: SampleSink) {
         self.srcRate = srcRate > 0 ? srcRate : 48000
@@ -171,8 +262,8 @@ final class CaptureState {
             mono[f] = sum
         }
 
-        // Linear resample 48k -> 16k.
-        var out = [Int16]()
+        // Resample 48k -> 16k.
+        var out = [Float]()
         out.reserveCapacity(Int(Double(n) * dstRate / srcRate) + 2)
         var i = 0
         while i < n {
@@ -180,17 +271,55 @@ final class CaptureState {
             let b = (i + 1 < n) ? mono[i + 1] : a
             let v = a + (b - a) * Float(phase)
             if abs(v) > peak { peak = abs(v) }
-            out.append(Int16(max(-1.0, min(1.0, v)) * 32767.0))
+            out.append(v)
             phase += srcRate / dstRate
             while phase >= 1.0 { phase -= 1.0; i += 1 }
         }
 
+        // Pull whatever microphone audio has arrived. The two devices run on
+        // independent clocks, so their block sizes differ; the shorter side is
+        // padded with silence rather than dropped, keeping the timeline aligned.
+        var micOut: [Float] = []
+        if let m = mic {
+            micOut = m.takePending()
+        }
+
+        var samples = [Int16]()
+        if mic != nil {
+            let count = max(out.count, micOut.count)
+            samples.reserveCapacity(count * 2)
+            for k in 0..<count {
+                let l = k < out.count ? out[k] : 0
+                let r = k < micOut.count ? micOut[k] : 0
+                if abs(r) > micPeak { micPeak = abs(r) }
+                samples.append(Int16(max(-1.0, min(1.0, l)) * 32767.0))
+                samples.append(Int16(max(-1.0, min(1.0, r)) * 32767.0))
+            }
+        } else {
+            samples.reserveCapacity(out.count)
+            for v in out {
+                samples.append(Int16(max(-1.0, min(1.0, v)) * 32767.0))
+            }
+        }
+
         lock.lock()
         frames &+= UInt64(n)
-        samplesOut &+= UInt64(out.count)
-        writer.write(out)
+        samplesOut &+= UInt64(samples.count)
+        writer.write(samples)
         lock.unlock()
     }
+}
+
+
+/// C-callable trampoline: receives the mic buffer and forwards it to MicState.
+func micFrameHandler(refcon: UnsafeMutableRawPointer?,
+                          inputData: UnsafePointer<AudioBufferList>?) {
+    guard let refcon, let inputData else { return }
+    let s = Unmanaged<MicState>.fromOpaque(refcon).takeUnretainedValue()
+    let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
+    guard abl.count > 0, abl[0].mDataByteSize > 0 else { return }
+    let bpf = max(1, s.channels * s.bytesPerSample)
+    s.consume(inputData, frameCount: Int(abl[0].mDataByteSize) / bpf)
 }
 
 // MARK: - Args
@@ -198,6 +327,8 @@ final class CaptureState {
 var outPath = "tap-capture.wav"
 var seconds = 10.0
 var streamMode = false
+// --mic adds the default input device as a second channel (right channel).
+var useMic = false
 let argv = Array(CommandLine.arguments.dropFirst())
 var a = 0
 while a < argv.count {
@@ -208,6 +339,10 @@ while a < argv.count {
         // Endless mode: raw PCM16 on stdout until terminated. Used by the live
         // pipeline so recording starts by itself and never stops on its own.
         streamMode = true
+    case "--mic":
+        // Capture the default input device alongside system audio. Output
+        // becomes interleaved stereo: left = others, right = you.
+        useMic = true
     default: break
     }
     a += 1
@@ -268,6 +403,51 @@ if streamMode {
 let state = CaptureState(srcRate: asbd.mSampleRate, channels: ch, bytesPerSample: bps, isFloat: isFloat, writer: sink)
 let box = Unmanaged.passRetained(state).toOpaque()
 
+// Microphone: read the default input device into the right channel. A failure
+// here is not fatal - the meeting still works, just without your own voice.
+var micDevice = AudioObjectID(kAudioObjectUnknown)
+var micProc: UnsafeMutableRawPointer?
+var micStateBox: UnsafeMutableRawPointer?
+if useMic {
+    if mic_default_device(&micDevice) == noErr, micDevice != kAudioObjectUnknown {
+        var micASBD = AudioStreamBasicDescription()
+        if mic_read_format(micDevice, &micASBD) > 0 {
+            let mch = Int(micASBD.mChannelsPerFrame)
+            let mbps = max(1, Int(micASBD.mBytesPerFrame) / max(1, mch))
+            let mfloat = (micASBD.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+            logLine("mic device \(micDevice): \(Int(micASBD.mSampleRate)) Hz, \(mch) ch, float=\(mfloat ? 1 : 0)")
+            let micState = MicState(srcRate: micASBD.mSampleRate, channels: mch,
+                                    bytesPerSample: mbps, isFloat: mfloat)
+            state.mic = micState
+            let mbox = Unmanaged.passRetained(micState).toOpaque()
+            micStateBox = mbox
+            // Swift closures cannot cross into CoreAudio: letting it _Block_copy
+            // one crashed with SIGBUS inside Block_copy. So the block is built in
+            // tap_helper.m and Swift only supplies a C function pointer.
+            logLine("creating mic IOProc...")
+            var proc: UnsafeMutableRawPointer?
+            let cs = mic_create_ioproc(micDevice, mbox, micFrameHandler, &proc)
+            logLine("mic IOProc cs=\(cs) proc=\(proc != nil)")
+            if cs == noErr, proc != nil {
+                micProc = proc
+                if mic_start(micDevice, proc!) == noErr {
+                    logLine("microphone capture started (right channel)")
+                } else {
+                    logLine("warning: microphone did not start; continuing without it")
+                    state.mic = nil
+                }
+            } else {
+                logLine("warning: microphone IOProc failed (\(osStatusName(cs))); continuing without it")
+                state.mic = nil
+            }
+        } else {
+            logLine("warning: cannot read microphone format; continuing without it")
+        }
+    } else {
+        logLine("warning: no default input device; continuing without mic")
+    }
+}
+
 // IOProc: derive frame count from the buffer list byte size.
 let ioBlock: AudioDeviceIOBlock = { _, inInputData, inInputTime, _, _ in
     let s = Unmanaged<CaptureState>.fromOpaque(box).takeUnretainedValue()
@@ -290,7 +470,7 @@ guard ss == noErr else {
 
 if streamMode {
     // Run until SIGTERM/SIGINT; the reader closes the pipe and we exit.
-    logLine("streaming PCM16 16kHz mono on stdout — send SIGTERM to stop")
+    logLine("streaming PCM16 16kHz \(useMic && state.mic != nil ? "stereo (L=others R=mic)" : "mono") on stdout — send SIGTERM to stop")
     signal(SIGTERM) { _ in exit(0) }
     signal(SIGINT) { _ in exit(0) }
     signal(SIGPIPE, SIG_IGN)
@@ -309,6 +489,10 @@ _ = AudioDeviceStop(aggID, pid)
 AudioDeviceDestroyIOProcID(aggID, pid)
 AudioHardwareDestroyAggregateDevice(aggID)
 _ = tap_destroy(tapID)
+if let dev = micProc != nil ? micDevice : nil, let proc = micProc {
+    _ = mic_stop(dev, proc)
+    _ = mic_destroy_ioproc(dev, proc)
+}
 sink.finish()
 
 logLine("captured \(state.frames) frames -> \(state.samplesOut) samples @16k, peak=\(state.peak), duration=\(Double(state.samplesOut) / 16000.0)s")

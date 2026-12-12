@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -32,7 +33,7 @@ from corrector import Corrector
 from direct_asr import DirectASR
 from minutes import MeetingStore
 from number_cards import extract as extract_numbers
-from speaker import SpeakerTracker
+from speaker import SpeakerInfo, SpeakerTracker
 from translator import Translator
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -75,7 +76,7 @@ def _capture_failure_reason(stderr: str) -> str:
 async def _kill_stale_captures() -> None:
     """Terminate any tap-capture processes left over from an earlier session."""
     proc = await asyncio.create_subprocess_exec(
-        "pkill", "-f", "tap-capture --stream",
+        "pkill", "-f", "tap-capture",
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
     with contextlib.suppress(Exception):
         await asyncio.wait_for(proc.wait(), timeout=5)
@@ -228,8 +229,11 @@ async def stream_capture_to_asr(socket: WebSocket, watch: list[str],
     # then fails with 'nope' — which the browser would see as a dropped link.
     await _kill_stale_captures()
 
+    capture_args = [str(config.capture_binary), "--stream"]
+    if config.capture_mic:
+        capture_args.append("--mic")
     tap = await asyncio.create_subprocess_exec(
-        str(config.capture_binary), "--stream",
+        *capture_args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -242,13 +246,41 @@ async def stream_capture_to_asr(socket: WebSocket, watch: list[str],
     buffer: list[bytes] = []
     collecting = True
 
+    mic_on = bool(config.capture_mic)
+    # Stereo frames are twice as wide as mono ones.
+    read_bytes = 6400 if mic_on else 3200
+    # Leftover bytes when a read ends mid-frame.
+    split_carry = [b""]
+
+    def split_channels(chunk: bytes) -> tuple[bytes, bytes]:
+        """Split interleaved L/R int16 into two mono streams.
+
+        Reads return arbitrary lengths, so a frame may be cut across two
+        chunks; the remainder is carried rather than dropped, otherwise every
+        boundary would shift the channels by one sample.
+        """
+        data = split_carry[0] + chunk
+        usable = len(data) - (len(data) % 4)
+        split_carry[0] = data[usable:]
+        data = data[:usable]
+        # Even bytes hold L (system audio), odd bytes hold R (microphone).
+        import numpy as np
+        arr = np.frombuffer(data, dtype=np.int16).reshape(-1, 2)
+        return arr[:, 0].tobytes(), arr[:, 1].tobytes()
+
     async def pump() -> None:
-        """Forward raw PCM from the recorder into the decoder."""
+        """Read the recorder, split channels, feed one decoder per channel.
+
+        With --mic the recorder emits interleaved stereo: left = system audio
+        (other participants), right = microphone (you). Reading that as mono
+        would mix both sides into one stream and make speaker attribution
+        meaningless.
+        """
         nonlocal collecting
         assert tap.stdout is not None
         try:
             while True:
-                chunk = await tap.stdout.read(3200)   # 100 ms @ 16 kHz mono
+                chunk = await tap.stdout.read(read_bytes)
                 if not chunk:
                     err = b""
                     if tap.stderr is not None:
@@ -258,23 +290,54 @@ async def stream_capture_to_asr(socket: WebSocket, watch: list[str],
                     if reason and not stop.is_set():
                         await send({"type": "error", "msg": reason})
                     break
-                if collecting:
-                    buffer.append(chunk)
+                if mic_on:
+                    left, right = split_channels(chunk)
+                    # Publish the remote channel's current level so the mic
+                    # decoder can tell speakers bleed from the user's voice.
+                    if asr_self is not None and left:
+                        import numpy as np
+                        arr = np.frombuffer(left, dtype=np.int16)
+                        asr_self.remote_level[0] = float(
+                            np.sqrt(np.mean((arr.astype(np.float64) / 32768.0) ** 2)))
                 else:
-                    asr.feed(chunk)
+                    left, right = chunk, b""
+                if collecting:
+                    buffer.append((left, right))
+                else:
+                    if left:
+                        asr.feed(left)
+                    if right and asr_self is not None:
+                        asr_self.feed(right)
         finally:
             asr.close()
+            if asr_self is not None:
+                asr_self.close()
 
     stop = asyncio.Event()
-    next_index = [0]
-    pump_task = asyncio.create_task(pump())
 
-    # Build the decoder off the event loop so status/keepalives still flow.
-    asr = await loop.run_in_executor(None, DirectASR)
+    # Decoders must exist BEFORE the pump starts: pump() calls asr.feed
+    # directly, so starting it first raised NameError on the first chunk and
+    # capture died silently. Recording is therefore started only after the
+    # decoders are constructed; the recorder subprocess is already running and
+    # its output queues in the pipe meanwhile.
+    asr = await loop.run_in_executor(None, DirectASR, "remote")
+    asr_self = None
+    if mic_on:
+        # Shares the process-wide model, so this is immediate.
+        asr_self = await loop.run_in_executor(None, DirectASR, "self")
     asr.start(loop)
+    if asr_self is not None:
+        asr_self.start(loop)
+
+    pump_task = asyncio.create_task(pump())
+    # Give the pump a moment to start draining before replaying the buffer.
+    await asyncio.sleep(0.05)
     # Replay everything captured while the model was loading.
-    for chunk in buffer:
-        asr.feed(chunk)
+    for left, right in buffer:
+        if left:
+            asr.feed(left)
+        if right and asr_self is not None:
+            asr_self.feed(right)
     buffer.clear()
     collecting = False
 
@@ -311,25 +374,134 @@ async def stream_capture_to_asr(socket: WebSocket, watch: list[str],
             await send({"type": "skipped", "reason": reason,
                         "count": skipped_total[0]})
 
-    async def relay() -> None:
-        """Push each decoded utterance with its speaker and figures."""
-        async for item in asr.results():
+    # Shared caption counter across both channels, so ids stay unique and in
+    # arrival order regardless of which decoder produced the line.
+    next_index = [0]
+    # Recent lines, used to spot microphone bleed from the speakers.
+    recent_remote: list[tuple[float, str]] = []
+    # Microphone results waiting to see whether a duplicate arrives.
+    pending_self: list[tuple[float, str, object, str]] = []
+    # How long a microphone line waits for a possible remote duplicate. Covers
+    # the measured gap between the two decoders finishing the same sentence.
+    ECHO_HOLD_S = 1.6
+
+    async def flush_pending_self(force: bool = False) -> None:
+        """Release held microphone lines, dropping duplicates of remote ones.
+
+        Concurrency guard: both relays call this, and Python awaits inside, so
+        without the flag two calls could pop the same item.
+        """
+        if flush_pending_self._busy:
+            return
+        flush_pending_self._busy = True
+        try:
+            now = time.time()
+            keep: list[tuple[float, str, object, str]] = []
+            for ts, text, audio, lang in pending_self:
+                if _is_echo_of_remote(text):
+                    await send({"type": "echo_dropped"})
+                    continue
+                if not force and now - ts < ECHO_HOLD_S:
+                    keep.append((ts, text, audio, lang))
+                    continue
+                await publish_line(text, audio, lang, True)
+            pending_self[:] = keep
+        finally:
+            flush_pending_self._busy = False
+    flush_pending_self._busy = False
+
+    def _is_echo_of_remote(text: str) -> bool:
+        """True when a microphone line duplicates something just said remotely.
+
+        With speakers (not headphones) the microphone picks up the remote
+        audio; measured at ~0.25x the left channel's energy, and it produced a
+        full duplicate caption. Energy gating alone is unreliable because the
+        two devices are not sample-aligned, so the decoded TEXT is compared
+        instead - that is what actually matters to the reader.
+        """
+        now = time.time()
+        # Only compare against lines from the last few seconds: the same words
+        # said again a minute later are legitimate.
+        recent_remote[:] = [(t, s) for t, s in recent_remote if now - t < 8.0]
+        key = _normalise_for_echo(text)
+        if not key:
+            return False
+        a = set(key.split())
+        if len(a) < 3:
+            # Too short to judge safely; a one-word line is genuinely ambiguous
+            # and dropping it could hide something the user said.
+            return False
+        for _, prev in recent_remote:
+            other = _normalise_for_echo(prev)
+            if not other:
+                continue
+            if key == other:
+                return True
+            # Near-duplicates: ASR renders the same audio slightly differently
+            # on each channel ("slot" vs "slar"), so require a high token
+            # overlap rather than exact equality.
+            b = set(other.split())
+            if len(b) >= 3 and len(a & b) / max(len(a), len(b)) >= 0.7:
+                return True
+        return False
+
+    async def publish_line(text: str, audio, lang: str, is_self: bool) -> None:
+        """Emit one caption with its speaker, figures and downstream work."""
+        idx = next_index[0]
+        next_index[0] += 1
+        if is_self:
+            # Microphone audio is the user by definition: no clustering needed,
+            # and the label must never drift to "发言人 N".
+            info = SpeakerInfo("self", tracker.self_label if tracker else "我", 1.0)
+        else:
+            info = await attribute(audio)
+        await send({
+            "type": "line", "id": idx, "text": text, "lang": lang,
+            "speaker": info.id if info else "?",
+            "speaker_label": info.label if info else "发言人 ?",
+            "speaker_new": bool(info.is_new) if info else False,
+        })
+        if info and info.is_new:
+            await send({"type": "roster", "speakers": tracker.roster()})
+        asyncio.create_task(process_line(idx, text, info, lang))
+        await drain_skips()
+
+    async def relay_stream(decoder, is_self: bool) -> None:
+        """Push one channel's decoded utterances with speaker and figures."""
+        async for item in decoder.results():
             if item is None:
                 continue
-            text, audio, lang = item
-            idx = next_index[0]
-            next_index[0] += 1
-            info = await attribute(audio)
-            await send({
-                "type": "line", "id": idx, "text": text, "lang": lang,
-                "speaker": info.id if info else "?",
-                "speaker_label": info.label if info else "发言人 ?",
-                "speaker_new": bool(info.is_new) if info else False,
-            })
-            if info and info.is_new:
-                await send({"type": "roster", "speakers": tracker.roster()})
-            asyncio.create_task(process_line(idx, text, info, lang))
-            await drain_skips()
+            text, audio, lang, channel = item
+
+            if is_self:
+                # Speakers bleed into the microphone, so a microphone line can
+                # duplicate what the other person just said. The microphone
+                # usually decodes FASTER, so it arrives first with nothing to
+                # compare against. Hold it briefly; if the remote line shows up
+                # in that window this was bleed and is dropped, otherwise it is
+                # the user speaking and gets published.
+                pending_self.append((time.time(), text, audio, lang))
+                continue
+            recent_remote.append((time.time(), text))
+            await publish_line(text, audio, lang, False)
+            await flush_pending_self()
+
+    async def relay() -> None:
+        """Run the remote and microphone relays concurrently.
+
+        Microphone results are attributed to "我" directly. The speaker
+        tracker is not asked about them: its voiceprints are trained on what
+        the other participants sound like, and a microphone recording has a
+        different channel colouring anyway.
+        """
+        tasks = [asyncio.create_task(relay_stream(asr, False))]
+        if asr_self is not None:
+            tasks.append(asyncio.create_task(relay_stream(asr_self, True)))
+        await asyncio.gather(*tasks)
+        # Release anything still held for echo comparison, or the user's last
+        # sentence before "end meeting" would never appear.
+        await flush_pending_self(force=True)
+
 
     try:
         # pump_task was already started above (before the model load) so that
@@ -378,6 +550,14 @@ class _Session:
         self.records: dict[int, dict] = {}
         self.figures: list[dict] = []
         self.store = None
+
+
+_ECHO_STRIP = re.compile(r"[^\w\u4e00-\u9fff]+")
+
+
+def _normalise_for_echo(text: str) -> str:
+    """Lowercase word/CJK-only form used to compare the two channels."""
+    return _ECHO_STRIP.sub(" ", (text or "").lower()).strip()
 
 
 def _highlight_spans(text: str, year: int) -> list[list[int]]:

@@ -113,3 +113,60 @@ OSStatus tap_create_aggregate(AudioObjectID tapID, AudioObjectID *outDevice) {
     CFRelease(tapUID);
     return st;
 }
+
+// MARK: - Microphone input
+//
+// The audio tap captures SYSTEM audio only. To hear the local speaker as well,
+// the default input device is read with a second IOProc and mixed as a second
+// channel downstream.
+
+OSStatus mic_default_device(AudioObjectID *outDevice) {
+    AudioObjectPropertyAddress addr = {
+        .mSelector = kAudioHardwarePropertyDefaultInputDevice,
+        .mScope = kAudioObjectPropertyScopeGlobal,
+        .mElement = kAudioObjectPropertyElementMain
+    };
+    UInt32 size = sizeof(AudioObjectID);
+    AudioObjectID dev = kAudioObjectUnknown;
+    OSStatus st = AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &dev);
+    if (st == noErr && dev != kAudioObjectUnknown) { *outDevice = dev; }
+    return st;
+}
+
+uint32_t mic_read_format(AudioObjectID device, void *outASBD) {
+    AudioObjectPropertyAddress addr = {
+        .mSelector = kAudioDevicePropertyStreamFormat,
+        .mScope = kAudioDevicePropertyScopeInput,
+        .mElement = kAudioObjectPropertyElementMain
+    };
+    UInt32 size = sizeof(AudioStreamBasicDescription);
+    OSStatus st = AudioObjectGetPropertyData(device, &addr, 0, NULL, &size, outASBD);
+    return (st == noErr) ? size : 0;
+}
+
+OSStatus mic_create_ioproc(AudioObjectID device, void *refcon,
+                           MicFrameHandler handler, void **outProcID) {
+    AudioDeviceIOProcID procID = NULL;
+    AudioDeviceIOBlock block = ^(const AudioTimeStamp *now,
+                                 const AudioBufferList *inputData,
+                                 const AudioTimeStamp *inputTime,
+                                 AudioBufferList *outputData,
+                                 const AudioTimeStamp *outputTime) {
+        handler(refcon, inputData);
+    };
+    OSStatus st = AudioDeviceCreateIOProcIDWithBlock(&procID, device, NULL, block);
+    if (st == noErr) { *outProcID = (void *)procID; }
+    return st;
+}
+
+OSStatus mic_start(AudioObjectID device, void *procID) {
+    return AudioDeviceStart(device, (AudioDeviceIOProcID)procID);
+}
+
+OSStatus mic_stop(AudioObjectID device, void *procID) {
+    return AudioDeviceStop(device, (AudioDeviceIOProcID)procID);
+}
+
+OSStatus mic_destroy_ioproc(AudioObjectID device, void *procID) {
+    return AudioDeviceDestroyIOProcID(device, (AudioDeviceIOProcID)procID);
+}

@@ -435,6 +435,9 @@ function startListening() {
       renderCorrection(m.id, m.text, m.highlights);
     } else if (m.type === 'translation') {
       renderTranslation(m.id, m.text);
+    } else if (m.type === 'echo_dropped') {
+      // Speaker bleed captured by the microphone: the line was a duplicate of
+      // something already shown, so nothing is displayed. No UI action needed.
     } else if (m.type === 'native') {
       // Chinese input is already Chinese: nothing to translate, so hide the
       // "翻译中…" placeholder instead of leaving it spinning.

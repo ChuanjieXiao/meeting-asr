@@ -58,6 +58,10 @@ _DEFAULTS: dict[str, Any] = {
     "capture": {
         "default_seconds": 20,
         "binary": "tap-capture/tap-capture",
+        # Capture the microphone alongside system audio (stereo: L=others,
+        # R=self). Off by default so an un-granted permission cannot break
+        # capture for someone who only wants to hear the other side.
+        "mic": False,
     },
     "keywords": {
         "watchlist": [],

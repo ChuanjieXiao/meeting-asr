@@ -127,6 +127,28 @@ def _lang_of(detected: "str | None", text: str) -> str:
     return "zh" if DirectASR._is_chinese(text) else ("en" if text.isascii() else "?")
 
 
+_MODEL = None
+_MODEL_LOCK = __import__("threading").Lock()
+
+
+def _shared_model():
+    """Process-wide WhisperModel, loaded once.
+
+    Two decoders exist when the microphone is on (one per channel). Loading the
+    weights twice doubled startup and doubled memory for no benefit.
+    """
+    global _MODEL
+    with _MODEL_LOCK:
+        if _MODEL is None:
+            from faster_whisper import WhisperModel
+            _MODEL = WhisperModel(
+                str(config.model_dir),
+                device="cpu",
+                compute_type="int8",
+            )
+        return _MODEL
+
+
 class DirectASR:
     """Single-producer, single-consumer streaming transcription."""
 
@@ -136,19 +158,26 @@ class DirectASR:
     AUDIO_WINDOW = 4.0
     SAMPLE_RATE = 16000
 
-    def __init__(self):
-        from faster_whisper import WhisperModel
+    def __init__(self, channel: str = "remote"):
+        """`channel` tags every result: "remote" (others) or "self" (you).
 
-        # Loading takes ~9 s on this machine. Construction happens before any
-        # audio is fed, so nobody records the silence it costs - but the caller
-        # must build this BEFORE starting capture, otherwise a meeting that
-        # begins talking during load loses its opening words (measured: a
-        # sentence spoken at +1.5 s produced zero captions).
-        self.model = WhisperModel(
-            str(config.model_dir),
-            device="cpu",
-            compute_type="int8",
-        )
+        The recorder emits interleaved stereo - left = system audio, right =
+        microphone - so two DirectASR instances share one model-less split and
+        each labels its own side. Passing it here keeps the tag attached to
+        results, rather than the server having to remember which decoder a line
+        came from.
+        """
+        self.channel = channel
+        # Level of the remote channel at the time this block arrived, plus a
+        # decayed baseline for when the remote side is idle.
+        self.remote_level = [0.0, 0.0]   # [instant, decayed]
+
+        # Loading takes ~9 s on this machine, and with the microphone enabled
+        # there are two decoders (remote + self), so a fresh load per meeting
+        # cost ~18 s of silence before the first caption. One WhisperModel is
+        # thread-safe for transcribe() and memory-mapped, so both decoders
+        # share a single process-wide instance.
+        self.model = _shared_model()
         # "en" pins English; "auto" lets the model detect per segment, which is
         # what a multilingual model needs for mixed Chinese/English meetings.
         self.language = str(config.asr.get("language", "en"))
@@ -231,6 +260,16 @@ class DirectASR:
     # Very short blips are usually "mm-hm" or a chair scrape. Raising this
     # below 0.6 would emit fragments with no context.
     MIN_SEGMENT_S = 0.6
+
+    # Speaker bleed rejection (microphone channel only).
+    #
+    # With speakers rather than headphones the microphone hears the remote
+    # audio too. Measured ratio of microphone energy to system-audio energy
+    # during playback: 0.16-0.53, median 0.24. Anything at or below this is
+    # bleed; the user's own voice during playback sits well above it.
+    ECHO_RATIO = 0.6
+    # Energy level below which the remote channel counts as silent.
+    REMOTE_ACTIVE_RMS = 0.02
 
     def _worker(self) -> None:
         """Accumulate speech into utterances and decode each one once.
@@ -345,6 +384,24 @@ class DirectASR:
             return
         self._loop.call_soon_threadsafe(self._skips.put_nowait, reason)
 
+    def _is_bleed(self, audio) -> bool:
+        """True when microphone audio looks like speaker output, not the user.
+
+        Compares this block's level against the remote channel's most recent
+        level. Neither AEC nor sample alignment is available here, so the ratio
+        is the only usable signal; the threshold sits above every bleed ratio
+        measured (max 0.53) with margin for real speech.
+        """
+        import numpy as np
+        if audio.size == 0:
+            return False
+        rms = float(np.sqrt(np.mean(audio.astype(np.float64) ** 2)))
+        remote = self.remote_level[0]
+        if remote < self.REMOTE_ACTIVE_RMS:
+            # Nobody is playing anything, so this is the user speaking.
+            return False
+        return rms < remote * self.ECHO_RATIO
+
     def _transcribe(self, audio, language):
         """One decode attempt. Returns (text, segments, detected_language)."""
         try:
@@ -373,6 +430,13 @@ class DirectASR:
 
         audio = np.frombuffer(pcm, dtype="<i2").astype("float32") / 32768.0
         self._last_audio = audio   # kept for speaker attribution below
+
+        # Microphone captured while the remote side is loud is usually the
+        # speakers bleeding in, not the user speaking. Decoding it produced
+        # duplicate captions; dropping it here avoids spending a decode on a
+        # copy of something already on screen.
+        if self.channel == "self" and self._is_bleed(audio):
+            return
 
         # Language handling is the dominant cost. Measured on this machine:
         #   auto (detect + decode)    ~1600 ms
@@ -432,7 +496,8 @@ class DirectASR:
                 # The audio travels with the text so the consumer can run
                 # speaker attribution without re-reading the decoder buffer;
                 # the language decides whether a translation is needed.
-                self._post((sentence, audio, _lang_of(detected, sentence)))
+                self._post((sentence, audio, _lang_of(detected, sentence),
+                            self.channel))
 
     @staticmethod
     def _ends_sentence(text: str) -> bool:
